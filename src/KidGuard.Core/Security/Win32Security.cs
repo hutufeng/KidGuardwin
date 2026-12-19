@@ -115,6 +115,98 @@ public static class Win32Security
         return false;
     }
 
+    /// <summary>
+    /// 实时检测电脑当前是否处于「已登录用户 + 未锁定（非 Win+L / 非注销 / 非登录界面）」状态。
+    /// 用于在发送任何通知前的最后一道硬校验闸门，不依赖事件顺序或回调延迟。
+    /// </summary>
+    public static bool IsUserDesktopActiveAndUnlocked()
+    {
+        try
+        {
+            var currentSessionId = Process.GetCurrentProcess().SessionId;
+            if (currentSessionId != 0)
+            {
+                // 桌面代理进程（Session 1+）：同时校验输入桌面名与同会话 LogonUI.exe
+                if (IsCurrentDesktopLocked())
+                    return false;
+                return !IsLogonUiRunningInSession((uint)currentSessionId);
+            }
+
+            // Windows 服务进程（Session 0）：查找活跃控制台/WTSActive 会话，
+            // 必须存在已登录用户令牌，且该会话内不存在 LogonUI.exe（锁屏/登录界面）
+            foreach (var sessionId in GetCandidateActiveSessionIds())
+            {
+                if (!WTSQueryUserToken(sessionId, out var token))
+                    continue;
+
+                CloseHandle(token);
+                if (!IsLogonUiRunningInSession(sessionId))
+                    return true;
+            }
+
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsLogonUiRunningInSession(uint sessionId)
+    {
+        try
+        {
+            var procs = Process.GetProcessesByName("LogonUI");
+            try
+            {
+                foreach (var p in procs)
+                {
+                    if ((uint)p.SessionId == sessionId)
+                        return true;
+                }
+            }
+            finally
+            {
+                foreach (var p in procs)
+                    p.Dispose();
+            }
+        }
+        catch
+        {
+            // 忽略瞬时权限或进程退出异常
+        }
+
+        return false;
+    }
+
+    /// <summary>检查当前交互会话输入桌面是否处于锁屏/登录界面（Winlogon），用于 Agent 端实时防漏报</summary>
+    public static bool IsCurrentDesktopLocked()
+    {
+        var hDesktop = IntPtr.Zero;
+        try
+        {
+            hDesktop = OpenInputDesktop(0, false, DESKTOP_READOBJECTS);
+            if (hDesktop == IntPtr.Zero)
+                return true; // 无权打开输入桌面时通常正是处于 Winlogon 安全锁屏界面
+
+            var buf = new byte[256];
+            if (!GetUserObjectInformation(hDesktop, UOI_NAME, buf, buf.Length, out var needed))
+                return false;
+
+            var name = System.Text.Encoding.Unicode.GetString(buf, 0, Math.Min(needed, buf.Length)).TrimEnd('\0');
+            return !string.Equals(name, "Default", StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (hDesktop != IntPtr.Zero)
+                CloseDesktop(hDesktop);
+        }
+    }
+
     /// <summary>检查当前是否存在已登录用户的活跃桌面会话（用于开机未登录密码界面静音）</summary>
     public static bool HasActiveLoggedInUserSession()
     {
@@ -456,4 +548,21 @@ public static class Win32Security
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
+
+    private const uint DESKTOP_READOBJECTS = 0x0001;
+    private const int UOI_NAME = 2;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool GetUserObjectInformation(
+        IntPtr hObj,
+        int nIndex,
+        byte[] pvInfo,
+        int nLength,
+        out int lpnLengthNeeded);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool CloseDesktop(IntPtr hDesktop);
 }

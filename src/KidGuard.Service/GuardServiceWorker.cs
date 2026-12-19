@@ -20,6 +20,7 @@ public sealed class GuardServiceWorker
     private readonly SemaphoreSlim _watchdogWake = new(0, 1);
     private volatile bool _isShuttingDown;
     private volatile bool _agentEverObserved;
+    private volatile bool _explicitlyLockedOrLoggedOff;
     private string _lastUserLocalAppData = string.Empty;
 
     public AppConfig Config => _config;
@@ -34,7 +35,11 @@ public sealed class GuardServiceWorker
         LoadedConfigPath = _paths.ResolveConfigPathForLoad();
         _config = AppConfig.LoadOrDefault(LoadedConfigPath);
         _notifier = new NotificationDispatcher(_config);
-        _engine = new SessionEngine(_paths, _config, _notifier);
+        _engine = new SessionEngine(
+            _paths,
+            _config,
+            _notifier,
+            _isConsoleMode ? null : Win32Security.IsUserDesktopActiveAndUnlocked);
         _paths.AppendLog("Service", $"配置加载路径：{LoadedConfigPath}（存在：{File.Exists(LoadedConfigPath)}），已启用通道：{_notifier.EnabledChannelNames}");
     }
 
@@ -50,7 +55,10 @@ public sealed class GuardServiceWorker
         }
 
         if (reason.Contains("注销", StringComparison.OrdinalIgnoreCase))
+        {
+            _explicitlyLockedOrLoggedOff = true;
             _engine.SetSessionSilent(true, reason);
+        }
 
         _engine.ClearServiceRunningFlag();
         _engine.MarkGracefulExit(reason);
@@ -59,12 +67,14 @@ public sealed class GuardServiceWorker
 
     public void HandleSessionLockedEvent(string reason)
     {
+        _explicitlyLockedOrLoggedOff = true;
         _engine.SetSessionSilent(true, reason);
         _paths.AppendLog("Service", $"检测到会话锁定：{reason}，已禁止一切通知。");
     }
 
     public void HandleSessionActiveEvent(string reason)
     {
+        _explicitlyLockedOrLoggedOff = false;
         _engine.SetSessionSilent(false, reason);
         _paths.AppendLog("Service", $"检测到活跃桌面事件：{reason}，恢复通知并唤醒看门狗检查。");
         try
@@ -172,7 +182,9 @@ public sealed class GuardServiceWorker
 
             case IpcCommands.Heartbeat:
                 _agentEverObserved = true;
-                _engine.SetSessionSilent(false, "收到桌面代理心跳");
+                // 绝对禁止用 Agent 心跳覆盖明确的 Win+L 锁屏 / 注销静音状态（防止竞态冲掉静音标志！）
+                if (!_explicitlyLockedOrLoggedOff && _engine.IsSessionSilent)
+                    _engine.SetSessionSilent(false, "收到桌面代理心跳（未处于锁定/注销）");
                 _engine.RecordUsageDelta(req.UsageDelta, req.UserLocalAppData);
                 return new IpcResponse { Success = true, Snapshot = _engine.GetSnapshot(now) };
 
@@ -271,7 +283,8 @@ public sealed class GuardServiceWorker
                 var now = DateTimeOffset.Now;
                 var snap = _engine.GetSnapshot(now);
 
-                if (!_isShuttingDown && snap.Phase != GuardPhase.Maintenance && !_engine.IsSessionSilent)
+                var desktopReady = _isConsoleMode || Win32Security.IsUserDesktopActiveAndUnlocked();
+                if (!_isShuttingDown && snap.Phase != GuardPhase.Maintenance && !_engine.IsSessionSilent && desktopReady)
                 {
                     var agentRunning = Win32Security.IsProcessRunning("KidGuard.Agent");
                     if (agentRunning)

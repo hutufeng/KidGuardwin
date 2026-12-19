@@ -20,8 +20,8 @@ public sealed class AppConfig
     /// <summary>临期提醒重复间隔（秒），默认 60 秒（1 分钟）</summary>
     public int WarningRepeatSeconds { get; set; } = 60;
 
-    /// <summary>异常结束延时告警宽限期（秒），默认 120 秒（2 分钟）用于排除关机/注销误报</summary>
-    public int DelayedAlertGraceSeconds { get; set; } = 120;
+    /// <summary>异常结束延时告警缓冲（秒），默认 15 秒（支持设为 0 即时发送），用于避开关机/重启瞬间竞态</summary>
+    public int DelayedAlertGraceSeconds { get; set; } = 15;
 
     public int[] PresetDurationsMinutes { get; set; } = [15, 30, 60];
     public int MaxCustomMinutes { get; set; } = 480;
@@ -63,7 +63,7 @@ public sealed class AppConfig
         UnauthWarnIntervalSeconds = Math.Clamp(UnauthWarnIntervalSeconds, 30, 600);
         WarningBeforeEndMinutes = Math.Clamp(WarningBeforeEndMinutes, 1, 30);
         WarningRepeatSeconds = Math.Clamp(WarningRepeatSeconds, 15, 300);
-        DelayedAlertGraceSeconds = Math.Clamp(DelayedAlertGraceSeconds, 30, 600);
+        DelayedAlertGraceSeconds = Math.Clamp(DelayedAlertGraceSeconds, 0, 600);
         MaxCustomMinutes = Math.Clamp(MaxCustomMinutes, 15, 1440);
         OtpValidMinutes = Math.Clamp(OtpValidMinutes, 1, 30);
         OtpCooldownSeconds = Math.Clamp(OtpCooldownSeconds, 10, 300);

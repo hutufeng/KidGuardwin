@@ -23,6 +23,7 @@ public sealed class SessionEngine
     private readonly AppConfig _config;
     private readonly INotificationDispatcher _notifier;
     private readonly OtpManager _otp;
+    private readonly Func<bool>? _canSendNotification;
 
     private GuardState _state;
     private List<SessionReport> _pendingReports;
@@ -52,11 +53,16 @@ public sealed class SessionEngine
             : $"退出静音状态（{reason}），恢复正常通知。");
     }
 
-    public SessionEngine(KidGuardPaths paths, AppConfig config, INotificationDispatcher notifier)
+    public SessionEngine(
+        KidGuardPaths paths,
+        AppConfig config,
+        INotificationDispatcher notifier,
+        Func<bool>? canSendNotification = null)
     {
         _paths = paths;
         _config = config;
         _notifier = notifier;
+        _canSendNotification = canSendNotification;
         _otp = new OtpManager(
             config.OtpValidMinutes,
             config.OtpCooldownSeconds,
@@ -167,9 +173,30 @@ public sealed class SessionEngine
         }
     }
 
-    /// <summary>处理已到期且未因关机/注销取消的延时告警（维护/注销/锁屏模式下暂停一切通知）；每次同步磁盘以接收 Agent 写入的反向告警</summary>
+    /// <summary>发送前统一实时状态校验：维护/静音/锁定/注销/未登录时一律禁止发送通知</summary>
+    private bool CanEmitAutomaticNotification()
+    {
+        lock (_lock)
+        {
+            if (_state.Phase == GuardPhase.Maintenance || _isSessionSilent)
+                return false;
+        }
+
+        if (_canSendNotification is not null && !_canSendNotification())
+        {
+            _paths.AppendLog("Engine", "发送前实时检测到锁定/注销/未登录状态，已拦截通知。");
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>处理已到期且未因关机/注销取消的延时告警（维护/注销/锁屏/未登录状态下禁止发送）；每次同步磁盘以接收 Agent 写入的反向告警</summary>
     public async Task<int> FlushDueDelayedAlertsAsync(DateTimeOffset now, CancellationToken ct = default)
     {
+        if (!CanEmitAutomaticNotification())
+            return 0;
+
         List<DelayedAlert> due;
         lock (_lock)
         {
@@ -394,7 +421,11 @@ public sealed class SessionEngine
             }
             else if (_state.Phase == GuardPhase.Unauthorized && !_isSessionSilent)
             {
-                if (!_state.LastUnauthWarnAt.HasValue
+                if (_canSendNotification is not null && !_canSendNotification())
+                {
+                    // 发送前实时检测到锁定/注销/未登录，不递增提醒次数也不发通知
+                }
+                else if (!_state.LastUnauthWarnAt.HasValue
                     || (now - _state.LastUnauthWarnAt.Value).TotalSeconds >= _config.UnauthWarnIntervalSeconds)
                 {
                     shouldSendUnauthWarn = true;
@@ -414,16 +445,22 @@ public sealed class SessionEngine
 
         if (shouldSendUnauthWarn)
         {
-            await _notifier.SendToAllAsync(
-                $"[{_config.DeviceName}] 未授权使用提醒",
-                $"电脑当前处于未授权状态（第 {_warnSequence} 次提醒）。\n时间：{now:yyyy-MM-dd HH:mm:ss}",
-                ct);
+            if (CanEmitAutomaticNotification())
+            {
+                await _notifier.SendToAllAsync(
+                    $"[{_config.DeviceName}] 未授权使用提醒",
+                    $"电脑当前处于未授权状态（第 {_warnSequence} 次提醒）。\n时间：{now:yyyy-MM-dd HH:mm:ss}",
+                    ct);
+            }
         }
     }
 
-    /// <summary>推送待发送报告队列（维护/注销/锁屏模式下暂停一切通知）；每条发送成功后立即删除并清理临时文件</summary>
+    /// <summary>推送待发送报告队列（维护/注销/锁屏/未登录状态下禁止发送）；每条发送成功后立即删除并清理临时文件</summary>
     public async Task<int> FlushPendingReportsAsync(CancellationToken ct = default)
     {
+        if (!CanEmitAutomaticNotification())
+            return 0;
+
         List<SessionReport> snapshot;
         lock (_lock)
         {

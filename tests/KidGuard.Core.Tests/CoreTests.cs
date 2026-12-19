@@ -256,6 +256,36 @@ public sealed class CoreTests : IDisposable
     }
 
     [Fact]
+    public async Task SessionEngine_BlocksNotifications_WhenLiveDesktopGuardReturnsFalse()
+    {
+        var paths = new KidGuardPaths(Path.Combine(_tempRoot, "live_guard"));
+        var notifier = new FakeNotifier { Online = true };
+        var desktopUnlocked = false;
+        var engine = new SessionEngine(
+            paths,
+            new AppConfig { UnauthWarnIntervalSeconds = 120, DelayedAlertGraceSeconds = 120 },
+            notifier,
+            () => desktopUnlocked);
+
+        var t0 = new DateTimeOffset(2026, 12, 19, 17, 40, 0, TimeSpan.FromHours(8));
+        engine.ScheduleDelayedAlert("Watchdog", "锁屏期间待发", t0);
+
+        // 未调用 SetSessionSilent，但实时检测为锁定/未登录/注销 -> 全部拦截且不递增提醒次数
+        await engine.TickAsync(t0.AddMinutes(5));
+        Assert.Equal(0, await engine.FlushDueDelayedAlertsAsync(t0.AddMinutes(5)));
+        Assert.Equal(0, await engine.FlushPendingReportsAsync());
+        Assert.Empty(notifier.Sent);
+        Assert.Equal(0, engine.GetSnapshot(t0.AddMinutes(5)).WarnSequence);
+
+        // 解锁后实时检测为 true -> 立即正常发送
+        desktopUnlocked = true;
+        await engine.TickAsync(t0.AddMinutes(6));
+        Assert.Equal(1, await engine.FlushDueDelayedAlertsAsync(t0.AddMinutes(6)));
+        Assert.Equal(1, engine.GetSnapshot(t0.AddMinutes(6)).WarnSequence);
+        Assert.True(notifier.Sent.Count >= 2);
+    }
+
+    [Fact]
     public async Task SessionEngine_Reboot_PreservesActiveSessionAndElapsedUsage_AndSettlesIfExpired()
     {
         var paths = new KidGuardPaths(Path.Combine(_tempRoot, "reboot_keep"));

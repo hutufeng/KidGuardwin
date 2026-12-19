@@ -144,9 +144,12 @@ public partial class App : Application
         }
     }
 
+    private bool IsLockedOrSilent()
+        => _isSessionLocked || !Win32Security.IsUserDesktopActiveAndUnlocked();
+
     private async Task SyncWithServiceAsync()
     {
-        if (_isExiting || _isSessionLocked) return;
+        if (_isExiting || IsLockedOrSilent()) return;
 
         var delta = _tracker.FlushDelta();
         var resp = await _client.HeartbeatAsync(delta);
@@ -284,7 +287,7 @@ public partial class App : Application
 
     private void CheckServiceHealth()
     {
-        if (_isExiting || _isSessionLocked) return;
+        if (_isExiting || IsLockedOrSilent()) return;
         if (_latestSnapshot?.Phase == GuardPhase.Maintenance || _settingsWindow?.IsInLocalMaintenance == true) return;
 
         // 若服务尚未安装或正在运行，则无需报警
@@ -334,7 +337,7 @@ public partial class App : Application
 
     private async Task FlushLocalDelayedAlertsIfDueAsync(DateTimeOffset now)
     {
-        if (_isExiting || _isSessionLocked) return;
+        if (_isExiting || IsLockedOrSilent()) return;
         if (_latestSnapshot?.Phase == GuardPhase.Maintenance || _settingsWindow?.IsInLocalMaintenance == true) return;
 
         try
