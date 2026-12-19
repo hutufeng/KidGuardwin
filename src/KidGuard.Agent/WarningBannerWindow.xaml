@@ -1,0 +1,33 @@
+<Window x:Class="KidGuard.Agent.WarningBannerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="使用时间提醒"
+        Width="340"
+        SizeToContent="Height"
+        MinHeight="80"
+        WindowStyle="ToolWindow"
+        ResizeMode="NoResize"
+        Topmost="True"
+        ShowActivated="False"
+        ShowInTaskbar="False"
+        Background="#FFFBEB">
+    <Grid Margin="14,10">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+        <TextBlock x:Name="MessageText"
+                   Grid.Column="0"
+                   Text="提醒：时间即将结束，请及时保存。"
+                   TextWrapping="Wrap"
+                   VerticalAlignment="Center"
+                   FontSize="12.5"
+                   Foreground="#92400E"
+                   Margin="0,0,10,0"/>
+        <Button Grid.Column="1"
+                Content="知道了"
+                VerticalAlignment="Center"
+                Padding="10,5"
+                Click="DismissBtn_Click"/>
+    </Grid>
+</Window>

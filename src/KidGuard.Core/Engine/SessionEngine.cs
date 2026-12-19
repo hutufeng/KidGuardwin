@@ -1,0 +1,661 @@
+using System.Text;
+using KidGuard.Core.Config;
+using KidGuard.Core.Models;
+using KidGuard.Core.Notifications;
+using KidGuard.Core.Security;
+using KidGuard.Core.Storage;
+using KidGuard.Core.Tracking;
+
+namespace KidGuard.Core.Engine;
+
+/// <summary>
+/// 核心状态机与持久化引擎：
+/// - 单向通道（企微/PushPlus/Server酱）：提交即开始计时并通知
+/// - 双向通道（Telegram Bot）：发送内联按钮等待审批
+/// - 离线（发送失败）：不限制次数与时长，正常开始计时并入队待补报
+/// - 2 分钟延时告警：持久化到磁盘，关机/注销或重启(CreatedAt < BootTime)自动作废不误报
+/// - 单次任务统计：送达成功后立即自动清理
+/// </summary>
+public sealed class SessionEngine
+{
+    private readonly object _lock = new();
+    private readonly KidGuardPaths _paths;
+    private readonly AppConfig _config;
+    private readonly INotificationDispatcher _notifier;
+    private readonly OtpManager _otp;
+
+    private GuardState _state;
+    private List<SessionReport> _pendingReports;
+    private List<DelayedAlert> _delayedAlerts;
+    private int _warnSequence;
+    private string _statusMessage = "请申请使用时间";
+
+    public AppConfig Config => _config;
+    public KidGuardPaths Paths => _paths;
+
+    public SessionEngine(KidGuardPaths paths, AppConfig config, INotificationDispatcher notifier)
+    {
+        _paths = paths;
+        _config = config;
+        _notifier = notifier;
+        _otp = new OtpManager(
+            config.OtpValidMinutes,
+            config.OtpCooldownSeconds,
+            config.OtpMaxAttempts,
+            config.OtpLockoutMinutes);
+
+        _paths.EnsureDirectories();
+        _state = AtomicJsonStore.LoadOrCreate(_paths.StatePath, () => new GuardState());
+        _pendingReports = AtomicJsonStore.LoadOrCreate(_paths.PendingReportsPath, () => new List<SessionReport>());
+        _delayedAlerts = AtomicJsonStore.LoadOrCreate(_paths.DelayedAlertsPath, () => new List<DelayedAlert>());
+    }
+
+    /// <summary>启动时检查上次是否留有跨重启的 2 分钟延时告警，若有且发生在本次开机之前则作废</summary>
+    public int PurgeStaleDelayedAlertsOnStartup(DateTimeOffset bootTime)
+    {
+        lock (_lock)
+        {
+            var before = _delayedAlerts.Count;
+            _delayedAlerts.RemoveAll(a => a.CreatedAt < bootTime);
+            var removed = before - _delayedAlerts.Count;
+            if (removed > 0)
+            {
+                AtomicJsonStore.Save(_paths.DelayedAlertsPath, _delayedAlerts);
+                _paths.AppendLog("Engine", $"检测到关机/重启，已作废 {removed} 条延时告警，避免误报。");
+            }
+
+            // 顺手清理上次残留的合法退出标记
+            AtomicJsonStore.TryDelete(_paths.ExitMarkerPath);
+            return removed;
+        }
+    }
+
+    /// <summary>写入合法关机/注销/维护退出标记，并取消所有挂起中的延时告警</summary>
+    public void MarkGracefulExit(string reason)
+    {
+        lock (_lock)
+        {
+            AtomicJsonStore.Save(_paths.ExitMarkerPath, new GracefulExitMarker
+            {
+                Reason = reason,
+                MarkedAt = DateTimeOffset.Now
+            });
+
+            if (_delayedAlerts.Count > 0)
+            {
+                _paths.AppendLog("Engine", $"收到合法退出（{reason}），已取消 {_delayedAlerts.Count} 条挂起告警。");
+                _delayedAlerts.Clear();
+                AtomicJsonStore.Save(_paths.DelayedAlertsPath, _delayedAlerts);
+            }
+        }
+    }
+
+    /// <summary>若存在活动会话且因关机/注销结束，先结算并入队待补报，等下次开机联网送达后自动清理</summary>
+    public void FinalizeSessionForShutdown(DateTimeOffset now)
+    {
+        SessionReport? report = null;
+        lock (_lock)
+        {
+            if (_state.Phase == GuardPhase.Active && _state.CurrentSession is not null)
+            {
+                report = BuildAndClearSessionLocked(_state.CurrentSession, now, "关机/注销结束");
+                _state.Phase = GuardPhase.Unauthorized;
+                _state.PendingRequest = null;
+                SaveStateLocked();
+            }
+        }
+
+        if (report is not null)
+        {
+            EnqueueReport(report);
+            _paths.AppendLog("Engine", "关机前已保存本次使用统计，待下次联网推送后自动清理。");
+        }
+    }
+
+    public bool HasRecentGracefulExit(TimeSpan maxAge, DateTimeOffset now)
+    {
+        if (!File.Exists(_paths.ExitMarkerPath))
+            return false;
+
+        var marker = AtomicJsonStore.LoadOrCreate(_paths.ExitMarkerPath, () => new GracefulExitMarker());
+        return (now - marker.MarkedAt) <= maxAge;
+    }
+
+    /// <summary>登记一条 2 分钟延时告警（防关机/注销误报）</summary>
+    public DelayedAlert ScheduleDelayedAlert(string source, string message, DateTimeOffset now)
+    {
+        lock (_lock)
+        {
+            var alert = new DelayedAlert
+            {
+                Source = source,
+                Message = message,
+                CreatedAt = now,
+                SendAfter = now.AddSeconds(_config.DelayedAlertGraceSeconds)
+            };
+            _delayedAlerts.Add(alert);
+            AtomicJsonStore.Save(_paths.DelayedAlertsPath, _delayedAlerts);
+            _paths.AppendLog("Engine", $"已挂起延时告警（{_config.DelayedAlertGraceSeconds}s 后发送）：{message}");
+            return alert;
+        }
+    }
+
+    /// <summary>处理已到期且未因关机/注销取消的延时告警</summary>
+    public async Task<int> FlushDueDelayedAlertsAsync(DateTimeOffset now, CancellationToken ct = default)
+    {
+        List<DelayedAlert> due;
+        lock (_lock)
+        {
+            due = _delayedAlerts.Where(a => now >= a.SendAfter).ToList();
+        }
+
+        if (due.Count == 0) return 0;
+
+        var sentCount = 0;
+        foreach (var alert in due)
+        {
+            var title = $"[{_config.DeviceName}] 异常终止/强杀告警";
+            var body = $"来源：{alert.Source}\n" +
+                       $"事件：{alert.Message}\n" +
+                       $"发生时间：{alert.CreatedAt:yyyy-MM-dd HH:mm:ss}\n" +
+                       $"确认说明：超过 {_config.DelayedAlertGraceSeconds} 秒仍未关机/注销，判定为异常结束。";
+
+            var sent = await _notifier.SendToAllAsync(title, body, ct);
+            lock (_lock)
+            {
+                _delayedAlerts.RemoveAll(a => a.AlertId == alert.AlertId);
+                AtomicJsonStore.Save(_paths.DelayedAlertsPath, _delayedAlerts);
+            }
+
+            if (sent)
+            {
+                sentCount++;
+            }
+            else
+            {
+                // 当前离线，转入待补报队列，联网恢复后再发
+                EnqueueReport(new SessionReport
+                {
+                    Title = title,
+                    Body = body + "\n（产生时网络不可用，联网后补报）",
+                    CreatedAt = alert.CreatedAt
+                });
+            }
+        }
+
+        return sentCount;
+    }
+
+    /// <summary>提交使用时间申请（支持自定义分钟数与说明）</summary>
+    public async Task<(bool Accepted, string Message)> SubmitTimeRequestAsync(
+        int minutes,
+        string reason,
+        string? userLocalAppData,
+        DateTimeOffset now,
+        CancellationToken ct = default)
+    {
+        if (minutes < 1 || minutes > _config.MaxCustomMinutes)
+            return (false, $"请输入 1 ~ {_config.MaxCustomMinutes} 之间的分钟数。");
+
+        var cleanReason = (reason ?? string.Empty).Trim();
+
+        lock (_lock)
+        {
+            if (_state.Phase == GuardPhase.Maintenance)
+                return (false, "当前处于维护模式。");
+            if (_state.Phase == GuardPhase.Active)
+                return (false, "当前已在计时使用中。");
+        }
+
+        // 1) 若启用了 Telegram 内联按钮审批，尝试走审批流程
+        if (_notifier.SupportsRemoteApproval)
+        {
+            var reqId = Guid.NewGuid().ToString("N")[..8];
+            var sendResult = await _notifier.SendApprovalRequestAsync(
+                reqId, _config.DeviceName, minutes, _config.PresetDurationsMinutes, cleanReason, ct);
+
+            if (sendResult.Success)
+            {
+                lock (_lock)
+                {
+                    _state.Phase = GuardPhase.PendingApproval;
+                    _state.PendingRequest = new PendingRequest
+                    {
+                        RequestId = reqId,
+                        RequestedMinutes = minutes,
+                        Reason = cleanReason,
+                        RequestedAt = now,
+                        TelegramMessageId = sendResult.MessageId
+                    };
+                    _statusMessage = $"已发送 {minutes} 分钟申请，等待家长审批…";
+                    SaveStateLocked();
+                }
+
+                return (true, _statusMessage);
+            }
+
+            // Telegram 不可达（离线/网络失败）：不限制次数与时长，直接离线解锁并记录待补报
+            return StartSessionDirect(minutes, cleanReason, "离线自动放行", isOffline: true, userLocalAppData, now);
+        }
+
+        // 2) 单向通知通道（企业微信 Webhook / PushPlus / Server酱）或未配置：无需审批，直接开始计时并通知
+        var startTitle = $"[{_config.DeviceName}] 开始使用电脑";
+        var endsAt = now.AddMinutes(minutes);
+        var startBody = $"使用时长：{minutes} 分钟\n" +
+                        $"说明：{(string.IsNullOrWhiteSpace(cleanReason) ? "未填写" : cleanReason)}\n" +
+                        $"开始时间：{now:yyyy-MM-dd HH:mm:ss}\n" +
+                        $"预计结束：{endsAt:yyyy-MM-dd HH:mm:ss}";
+
+        var notified = await _notifier.SendToAllAsync(startTitle, startBody, ct);
+        if (!notified)
+        {
+            EnqueueReport(new SessionReport
+            {
+                Title = startTitle + "（离线补报）",
+                Body = startBody + "\n（开始时网络不可用，联网后补报）",
+                CreatedAt = now
+            });
+        }
+
+        return StartSessionDirect(
+            minutes,
+            cleanReason,
+            notified ? "免审批直接开始" : "离线自动放行",
+            isOffline: !notified,
+            userLocalAppData,
+            now);
+    }
+
+    private (bool Accepted, string Message) StartSessionDirect(
+        int minutes,
+        string reason,
+        string approvedBy,
+        bool isOffline,
+        string? userLocalAppData,
+        DateTimeOffset now)
+    {
+        lock (_lock)
+        {
+            _state.Phase = GuardPhase.Active;
+            _state.PendingRequest = null;
+            _state.LastUnauthWarnAt = null;
+            _state.LastExpireWarnAt = null;
+            _state.CurrentSession = new ActiveSession
+            {
+                StartedAt = now,
+                EndsAt = now.AddMinutes(minutes),
+                GrantedMinutes = minutes,
+                Reason = reason,
+                ApprovedBy = approvedBy,
+                IsOfflineGrant = isOffline,
+                BrowserUserProfileDir = userLocalAppData ?? string.Empty
+            };
+            _statusMessage = isOffline
+                ? $"网络不可用，已离线放行 {minutes} 分钟（联网后自动补报）"
+                : $"已开始计时，本次可用 {minutes} 分钟";
+            SaveStateLocked();
+        }
+
+        _paths.AppendLog("Engine", $"开始使用会话：{minutes} 分钟，方式：{approvedBy}，原因：{reason}");
+        return (true, _statusMessage);
+    }
+
+    /// <summary>应用 Telegram 内联按钮审批结果</summary>
+    public async Task ApplyApprovalDecisionAsync(
+        ApprovalDecision decision,
+        string? userLocalAppData,
+        DateTimeOffset now,
+        CancellationToken ct = default)
+    {
+        PendingRequest? pending;
+        lock (_lock)
+        {
+            pending = _state.PendingRequest;
+            if (_state.Phase != GuardPhase.PendingApproval || pending is null || pending.RequestId != decision.RequestId)
+                return;
+        }
+
+        if (decision.Approved)
+        {
+            StartSessionDirect(decision.GrantedMinutes, pending.Reason, decision.DecidedBy, isOffline: false, userLocalAppData, now);
+            await _notifier.SendToAllAsync(
+                $"[{_config.DeviceName}] 已批准开始使用",
+                $"批准时长：{decision.GrantedMinutes} 分钟\n审批人：{decision.DecidedBy}\n预计结束：{now.AddMinutes(decision.GrantedMinutes):HH:mm:ss}",
+                ct);
+        }
+        else
+        {
+            lock (_lock)
+            {
+                _state.Phase = GuardPhase.Unauthorized;
+                _state.PendingRequest = null;
+                _state.LastUnauthWarnAt = now;
+                _statusMessage = "家长已拒绝本次申请，请稍后重试或联系家长。";
+                SaveStateLocked();
+            }
+        }
+    }
+
+    public void CancelPendingRequest()
+    {
+        lock (_lock)
+        {
+            if (_state.Phase == GuardPhase.PendingApproval)
+            {
+                _state.Phase = GuardPhase.Unauthorized;
+                _state.PendingRequest = null;
+                _statusMessage = "已取消等待审批。";
+                SaveStateLocked();
+            }
+        }
+    }
+
+    /// <summary>接收来自桌面代理的前台使用时长与浏览器标题停留时长增量</summary>
+    public void RecordUsageDelta(UsageDeltaPayload? delta, string? userLocalAppData)
+    {
+        if (delta is null) return;
+        lock (_lock)
+        {
+            if (_state.Phase != GuardPhase.Active || _state.CurrentSession is null)
+                return;
+
+            if (!string.IsNullOrWhiteSpace(userLocalAppData) && string.IsNullOrWhiteSpace(_state.CurrentSession.BrowserUserProfileDir))
+                _state.CurrentSession.BrowserUserProfileDir = userLocalAppData;
+
+            foreach (var kv in delta.AppSeconds)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key) || kv.Value <= 0) continue;
+                _state.CurrentSession.AppUsageSeconds.TryGetValue(kv.Key, out var cur);
+                _state.CurrentSession.AppUsageSeconds[kv.Key] = cur + kv.Value;
+            }
+
+            foreach (var kv in delta.BrowserTitleSeconds)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key) || kv.Value <= 0) continue;
+                _state.CurrentSession.BrowserTitleSeconds.TryGetValue(kv.Key, out var cur);
+                _state.CurrentSession.BrowserTitleSeconds[kv.Key] = cur + kv.Value;
+            }
+
+            SaveStateLocked();
+        }
+    }
+
+    /// <summary>周期性 tick：处理到时结算报告 + 未授权每 2 分钟警告与通知</summary>
+    public async Task TickAsync(DateTimeOffset now, CancellationToken ct = default)
+    {
+        SessionReport? finishedReport = null;
+        bool shouldSendUnauthWarn = false;
+
+        lock (_lock)
+        {
+            if (_state.Phase == GuardPhase.Active && _state.CurrentSession is not null)
+            {
+                if (now >= _state.CurrentSession.EndsAt)
+                {
+                    finishedReport = BuildAndClearSessionLocked(_state.CurrentSession, now, "时间到达");
+                    _state.Phase = GuardPhase.Unauthorized;
+                    _state.LastUnauthWarnAt = now;
+                    _warnSequence++;
+                    _statusMessage = "使用时间已到，请继续申请或关机。";
+                    SaveStateLocked();
+                }
+            }
+            else if (_state.Phase == GuardPhase.Unauthorized)
+            {
+                if (!_state.LastUnauthWarnAt.HasValue
+                    || (now - _state.LastUnauthWarnAt.Value).TotalSeconds >= _config.UnauthWarnIntervalSeconds)
+                {
+                    shouldSendUnauthWarn = true;
+                    _state.LastUnauthWarnAt = now;
+                    _warnSequence++;
+                    _statusMessage = "尚未获得使用授权，请申请时间或关机。";
+                    SaveStateLocked();
+                }
+            }
+        }
+
+        if (finishedReport is not null)
+        {
+            EnqueueReport(finishedReport);
+            await FlushPendingReportsAsync(ct);
+        }
+
+        if (shouldSendUnauthWarn)
+        {
+            await _notifier.SendToAllAsync(
+                $"[{_config.DeviceName}] 未授权使用提醒",
+                $"电脑当前处于未授权状态（第 {_warnSequence} 次提醒）。\n时间：{now:yyyy-MM-dd HH:mm:ss}",
+                ct);
+        }
+    }
+
+    /// <summary>推送待发送报告队列；每条发送成功后立即从队列删除并清理临时文件</summary>
+    public async Task<int> FlushPendingReportsAsync(CancellationToken ct = default)
+    {
+        List<SessionReport> snapshot;
+        lock (_lock)
+        {
+            if (_pendingReports.Count == 0) return 0;
+            snapshot = _pendingReports.ToList();
+        }
+
+        var delivered = 0;
+        foreach (var report in snapshot)
+        {
+            var ok = await _notifier.SendToAllAsync(report.Title, report.Body, ct);
+            if (ok)
+            {
+                delivered++;
+                if (!string.IsNullOrWhiteSpace(report.TempArtifactPath))
+                    AtomicJsonStore.TryDelete(report.TempArtifactPath);
+
+                lock (_lock)
+                {
+                    _pendingReports.RemoveAll(r => r.ReportId == report.ReportId);
+                    AtomicJsonStore.Save(_paths.PendingReportsPath, _pendingReports);
+                }
+
+                _paths.AppendLog("Engine", $"报告推送成功并已自动清理记录：{report.Title}");
+            }
+            else
+            {
+                lock (_lock)
+                {
+                    var item = _pendingReports.FirstOrDefault(r => r.ReportId == report.ReportId);
+                    if (item is not null)
+                    {
+                        item.RetryCount++;
+                        AtomicJsonStore.Save(_paths.PendingReportsPath, _pendingReports);
+                    }
+                }
+            }
+        }
+
+        return delivered;
+    }
+
+    /// <summary>申请 4 位数字维护验证码并通过通知通道发送</summary>
+    public async Task<(bool Success, string Message)> RequestMaintenanceOtpAsync(DateTimeOffset now, CancellationToken ct = default)
+    {
+        if (!_notifier.HasAnyConfiguredChannel)
+            return (false, "尚未配置任何通知通道，无法发送维护验证码。");
+
+        var (allowed, code, msg) = _otp.IssueCode(now);
+        if (!allowed || code is null)
+            return (false, msg);
+
+        var (ok, detail) = await _notifier.SendToAllDetailedAsync(
+            $"[{_config.DeviceName}] 维护验证码",
+            $"本次 4 位维护验证码：{code}\n有效期：{_config.OtpValidMinutes} 分钟（用后即焚）\n如非家长本人操作，请忽略。",
+            ct);
+
+        _paths.AppendLog("OTP", ok ? $"维护验证码发送成功（{detail}）" : $"维护验证码发送失败：{detail}");
+        return ok
+            ? (true, $"已发送 4 位维护验证码至通知通道（{_config.OtpValidMinutes} 分钟内有效）。")
+            : (false, $"通知发送失败：{detail}");
+    }
+
+    /// <summary>校验 4 位维护验证码并进入维护模式</summary>
+    public (bool Success, string Message) VerifyOtpAndEnterMaintenance(string? code, DateTimeOffset now)
+    {
+        var (valid, msg) = _otp.Verify(code, now);
+        if (!valid)
+            return (false, msg);
+
+        lock (_lock)
+        {
+            _state.Phase = GuardPhase.Maintenance;
+            _state.MaintenanceStartedAt = now;
+            _state.PendingRequest = null;
+            _statusMessage = "已进入维护模式（已暂停提醒与看门狗告警）。";
+            SaveStateLocked();
+        }
+
+        MarkGracefulExit("维护模式");
+        return (true, "验证通过，已进入维护模式。");
+    }
+
+    public void ExitMaintenance(DateTimeOffset now)
+    {
+        lock (_lock)
+        {
+            if (_state.Phase != GuardPhase.Maintenance) return;
+            _state.Phase = _state.CurrentSession is not null && now < _state.CurrentSession.EndsAt
+                ? GuardPhase.Active
+                : GuardPhase.Unauthorized;
+            _state.MaintenanceStartedAt = null;
+            _state.LastUnauthWarnAt = now;
+            _statusMessage = _state.Phase == GuardPhase.Active ? "已恢复计时监控。" : "已恢复未授权提醒监控。";
+            SaveStateLocked();
+        }
+
+        AtomicJsonStore.TryDelete(_paths.ExitMarkerPath);
+    }
+
+    public ServiceSnapshot GetSnapshot(DateTimeOffset now)
+    {
+        lock (_lock)
+        {
+            var remaining = 0;
+            var granted = 0;
+            var isOffline = false;
+            var showWarningBanner = false;
+
+            if (_state.Phase == GuardPhase.Active && _state.CurrentSession is not null)
+            {
+                remaining = (int)Math.Max(0, Math.Ceiling((_state.CurrentSession.EndsAt - now).TotalSeconds));
+                granted = _state.CurrentSession.GrantedMinutes;
+                isOffline = _state.CurrentSession.IsOfflineGrant;
+                showWarningBanner = remaining > 0 && remaining <= _config.WarningBeforeEndMinutes * 60;
+            }
+
+            return new ServiceSnapshot
+            {
+                Phase = _state.Phase,
+                DeviceName = _config.DeviceName,
+                ServerTime = now,
+                RemainingSeconds = remaining,
+                GrantedMinutes = granted,
+                IsOfflineGrant = isOffline,
+                SupportsRemoteApproval = _notifier.SupportsRemoteApproval,
+                PresetDurationsMinutes = _config.PresetDurationsMinutes,
+                MaxCustomMinutes = _config.MaxCustomMinutes,
+                PendingReportCount = _pendingReports.Count,
+                PendingDelayedAlertCount = _delayedAlerts.Count,
+                WarnSequence = _warnSequence,
+                StatusMessage = _statusMessage,
+                ShouldShowPrompt = _state.Phase is GuardPhase.Unauthorized or GuardPhase.PendingApproval,
+                ShouldShowWarningBanner = showWarningBanner,
+                EnableDaclProtection = _config.EnableDaclProtection
+            };
+        }
+    }
+
+    private SessionReport BuildAndClearSessionLocked(ActiveSession session, DateTimeOffset endedAt, string endReason)
+    {
+        var websites = BrowserHistoryReader.CollectSessionWebsites(
+            session.BrowserUserProfileDir,
+            session.StartedAt,
+            session.BrowserTitleSeconds,
+            _paths.TempDir);
+
+        var body = FormatSessionReport(session, endedAt, endReason, websites);
+        _state.CurrentSession = null;
+
+        return new SessionReport
+        {
+            Title = $"[{_config.DeviceName}] 本次使用统计报告（{endReason}）",
+            Body = body,
+            CreatedAt = endedAt
+        };
+    }
+
+    private static string FormatSessionReport(
+        ActiveSession session,
+        DateTimeOffset endedAt,
+        string endReason,
+        List<WebsiteUsageEntry> websites)
+    {
+        var sb = new StringBuilder();
+        var actualMinutes = Math.Max(0, (int)Math.Round((endedAt - session.StartedAt).TotalMinutes));
+
+        sb.AppendLine($"结束原因：{endReason}");
+        sb.AppendLine($"授权方式：{session.ApprovedBy}{(session.IsOfflineGrant ? "（离线）" : "")}");
+        sb.AppendLine($"申请说明：{(string.IsNullOrWhiteSpace(session.Reason) ? "未填写" : session.Reason)}");
+        sb.AppendLine($"时间范围：{session.StartedAt:HH:mm:ss} ~ {endedAt:HH:mm:ss}（约 {actualMinutes} 分钟 / 授权 {session.GrantedMinutes} 分钟）");
+        sb.AppendLine();
+
+        sb.AppendLine("【使用软件 Top 10】");
+        var topApps = session.AppUsageSeconds
+            .OrderByDescending(kv => kv.Value)
+            .Take(10)
+            .ToList();
+        if (topApps.Count == 0)
+        {
+            sb.AppendLine("- 无前台软件记录");
+        }
+        else
+        {
+            foreach (var app in topApps)
+                sb.AppendLine($"- {app.Key}：{FormatDuration(app.Value)}");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("【访问网站与时长 Top 15】");
+        if (websites.Count == 0)
+        {
+            sb.AppendLine("- 无新增浏览器访问记录");
+        }
+        else
+        {
+            foreach (var site in websites.Take(15))
+                sb.AppendLine($"- {site.Domain}：访问 {site.Visits} 次，停留 {FormatDuration(site.DurationSeconds)}");
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+
+    public static string FormatDuration(int totalSeconds)
+    {
+        if (totalSeconds < 60) return $"{Math.Max(0, totalSeconds)} 秒";
+        var hours = totalSeconds / 3600;
+        var mins = (totalSeconds % 3600) / 60;
+        var secs = totalSeconds % 60;
+        if (hours > 0) return $"{hours}小时{mins}分";
+        return secs > 0 ? $"{mins}分{secs}秒" : $"{mins}分钟";
+    }
+
+    private void EnqueueReport(SessionReport report)
+    {
+        lock (_lock)
+        {
+            _pendingReports.Add(report);
+            AtomicJsonStore.Save(_paths.PendingReportsPath, _pendingReports);
+        }
+    }
+
+    private void SaveStateLocked()
+    {
+        AtomicJsonStore.Save(_paths.StatePath, _state);
+    }
+}

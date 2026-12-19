@@ -1,0 +1,25 @@
+# .NET build artifacts
+bin/
+obj/
+dist/
+*.user
+*.suo
+*.cache
+TestResults/
+
+# Portable runtime data & user secrets (NEVER commit!)
+config.json
+data/
+logs/
+temp/
+*.log
+*.zip
+
+# IDE
+.vs/
+.vscode/
+.idea/
+
+# OS
+Thumbs.db
+Desktop.ini
