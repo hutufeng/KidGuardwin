@@ -17,6 +17,7 @@ public sealed class KidGuardPaths
     public string PendingReportsPath => Path.Combine(DataDir, "pending_reports.json");
     public string DelayedAlertsPath => Path.Combine(DataDir, "delayed_alerts.json");
     public string ExitMarkerPath => Path.Combine(DataDir, "graceful_exit.json");
+    public string ServiceRunningFlagPath => Path.Combine(DataDir, "service_running.flag");
     public string TempDir => Path.Combine(DataDir, "temp");
     public string LogDir => Path.Combine(DataDir, "logs");
 

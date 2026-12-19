@@ -139,7 +139,7 @@ public sealed class SessionEngine
         }
     }
 
-    /// <summary>处理已到期且未因关机/注销取消的延时告警（维护模式下暂停一切通知）</summary>
+    /// <summary>处理已到期且未因关机/注销取消的延时告警（维护模式下暂停一切通知）；每次同步磁盘以接收 Agent 写入的反向告警</summary>
     public async Task<int> FlushDueDelayedAlertsAsync(DateTimeOffset now, CancellationToken ct = default)
     {
         List<DelayedAlert> due;
@@ -147,6 +147,8 @@ public sealed class SessionEngine
         {
             if (_state.Phase == GuardPhase.Maintenance)
                 return 0;
+
+            MergeDelayedAlertsFromDiskLocked();
             due = _delayedAlerts.Where(a => now >= a.SendAfter).ToList();
         }
 
@@ -265,6 +267,8 @@ public sealed class SessionEngine
             SaveStateLocked();
         }
 
+        // 开始新会话意味着已处于正常运行态，清理残留的合法退出标记避免后续强杀被跳过告警
+        AtomicJsonStore.TryDelete(_paths.ExitMarkerPath);
         _paths.AppendLog("Engine", $"开始使用会话：{minutes} 分钟，方式：{approvedBy}，原因：{reason}");
         return (true, _statusMessage);
     }
@@ -602,6 +606,72 @@ public sealed class SessionEngine
         var secs = totalSeconds % 60;
         if (hours > 0) return $"{hours}小时{mins}分";
         return secs > 0 ? $"{mins}分{secs}秒" : $"{mins}分钟";
+    }
+
+    private void MergeDelayedAlertsFromDiskLocked()
+    {
+        try
+        {
+            if (!File.Exists(_paths.DelayedAlertsPath))
+                return;
+
+            var diskAlerts = AtomicJsonStore.LoadOrCreate(_paths.DelayedAlertsPath, () => new List<DelayedAlert>());
+            var existingIds = _delayedAlerts.Select(a => a.AlertId).ToHashSet(StringComparer.Ordinal);
+            foreach (var item in diskAlerts)
+            {
+                if (!existingIds.Contains(item.AlertId))
+                {
+                    _delayedAlerts.Add(item);
+                    existingIds.Add(item.AlertId);
+                }
+            }
+        }
+        catch
+        {
+            // 忽略磁盘瞬时读取异常
+        }
+    }
+
+    /// <summary>服务正常启动时检查上次是否未正常退出（排除关机/重启），若是则挂起 2 分钟延时告警</summary>
+    public bool DetectPreviousAbnormalServiceExit(DateTimeOffset bootTime, DateTimeOffset now)
+    {
+        var flagPath = _paths.ServiceRunningFlagPath;
+        var hadAbnormalExit = false;
+
+        try
+        {
+            if (File.Exists(flagPath))
+            {
+                var prev = AtomicJsonStore.LoadOrCreate(flagPath, () => new GracefulExitMarker());
+                // 只有在本次开机之后写入、且没有配套合法退出标记时，才判定为进程被强杀/崩溃
+                if (prev.MarkedAt >= bootTime && !HasRecentGracefulExit(TimeSpan.FromMinutes(3), now))
+                {
+                    hadAbnormalExit = true;
+                    ScheduleDelayedAlert(
+                        "KidGuard.Service 自检",
+                        $"检测到服务上次在 {prev.MarkedAt:HH:mm:ss} 后异常终止或被强杀，现已恢复运行。",
+                        now);
+                }
+            }
+
+            // 写入本次运行中标记（仅正常关机/注销/维护退出时清除）
+            AtomicJsonStore.Save(flagPath, new GracefulExitMarker
+            {
+                Reason = "service_running",
+                MarkedAt = now
+            });
+        }
+        catch (Exception ex)
+        {
+            _paths.AppendLog("Engine", $"服务异常退出自检异常：{ex.Message}");
+        }
+
+        return hadAbnormalExit;
+    }
+
+    public void ClearServiceRunningFlag()
+    {
+        AtomicJsonStore.TryDelete(_paths.ServiceRunningFlagPath);
     }
 
     private void EnqueueReport(SessionReport report)

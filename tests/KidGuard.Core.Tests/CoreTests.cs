@@ -194,6 +194,44 @@ public sealed class CoreTests : IDisposable
     }
 
     [Fact]
+    public async Task SessionEngine_DetectsPreviousAbnormalServiceExit_AndMergesDiskDelayedAlerts()
+    {
+        var paths = new KidGuardPaths(Path.Combine(_tempRoot, "abnormal_svc"));
+        var notifier = new FakeNotifier { Online = true };
+        var engine = new SessionEngine(paths, new AppConfig { DelayedAlertGraceSeconds = 120 }, notifier);
+        var bootTime = new DateTimeOffset(2026, 12, 19, 10, 0, 0, TimeSpan.FromHours(8));
+        var now = bootTime.AddMinutes(30);
+
+        // 首次启动：无旧 flag，不报警，仅写入 flag
+        Assert.False(engine.DetectPreviousAbnormalServiceExit(bootTime, now));
+        Assert.True(File.Exists(paths.ServiceRunningFlagPath));
+
+        // 模拟进程被强杀后重新启动（flag 仍在且时间 >= bootTime，无合法退出标记）
+        var restarted = new SessionEngine(paths, new AppConfig { DelayedAlertGraceSeconds = 120 }, notifier);
+        Assert.True(restarted.DetectPreviousAbnormalServiceExit(bootTime, now.AddSeconds(30)));
+        Assert.Equal(1, await restarted.FlushDueDelayedAlertsAsync(now.AddSeconds(160)));
+        Assert.Single(notifier.Sent);
+        Assert.Contains("异常终止", notifier.Sent[0].Title);
+
+        // 模拟 Agent 外部直接追加一条延时告警到磁盘，Service 必须能合并并发送
+        notifier.Sent.Clear();
+        var externalAlerts = new List<DelayedAlert>
+        {
+            new()
+            {
+                Source = "Agent外部",
+                Message = "服务停止告警",
+                CreatedAt = now.AddMinutes(5),
+                SendAfter = now.AddMinutes(7)
+            }
+        };
+        AtomicJsonStore.Save(paths.DelayedAlertsPath, externalAlerts);
+        Assert.Equal(1, await restarted.FlushDueDelayedAlertsAsync(now.AddMinutes(8)));
+        Assert.Single(notifier.Sent);
+        Assert.Contains("服务停止告警", notifier.Sent[0].Body);
+    }
+
+    [Fact]
     public void BrowserHistoryReader_AggregatesDomainsWithVisitDurationAndTitleFallback_AndDeletesTempCopy()
     {
         var dbPath = Path.Combine(_tempRoot, "History");

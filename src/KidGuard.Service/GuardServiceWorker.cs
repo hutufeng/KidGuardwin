@@ -47,6 +47,7 @@ public sealed class GuardServiceWorker
             _engine.FinalizeSessionForShutdown(DateTimeOffset.Now);
         }
 
+        _engine.ClearServiceRunningFlag();
         _engine.MarkGracefulExit(reason);
         _paths.AppendLog("Service", $"记录合法系统事件：{reason}");
     }
@@ -70,7 +71,11 @@ public sealed class GuardServiceWorker
         _paths.AppendLog("Service", $"KidGuard 服务启动（模式：{(_isConsoleMode ? "控制台" : "Windows服务")}）。");
 
         // 启动时自动作废上一次开机前的 2 分钟延时告警（避免关机/重启误报）
-        _engine.PurgeStaleDelayedAlertsOnStartup(Win32Security.GetSystemBootTime());
+        var bootTime = Win32Security.GetSystemBootTime();
+        var now = DateTimeOffset.Now;
+        // 注意：先检测上次服务是否异常退出（此时 ExitMarker 还未被清理），再清理陈旧标记
+        _engine.DetectPreviousAbnormalServiceExit(bootTime, now);
+        _engine.PurgeStaleDelayedAlertsOnStartup(bootTime);
 
         var tasks = new List<Task>
         {
@@ -177,11 +182,13 @@ public sealed class GuardServiceWorker
             case IpcCommands.VerifyOtpEnterMaintenance:
             {
                 var (ok, msg) = _engine.VerifyOtpAndEnterMaintenance(req.OtpCode, now);
+                if (ok) _engine.ClearServiceRunningFlag();
                 return new IpcResponse { Success = ok, Message = msg, Snapshot = _engine.GetSnapshot(now) };
             }
 
             case IpcCommands.ExitMaintenance:
                 _engine.ExitMaintenance(now);
+                _engine.DetectPreviousAbnormalServiceExit(Win32Security.GetSystemBootTime(), now);
                 return new IpcResponse { Success = true, Message = "已退出维护模式", Snapshot = _engine.GetSnapshot(now) };
 
             case IpcCommands.NotifyGracefulExit:
@@ -268,6 +275,10 @@ public sealed class GuardServiceWorker
                                 "KidGuard.Service 看门狗",
                                 "检测到桌面代理 KidGuard.Agent 异常结束，已尝试自动拉起。",
                                 now);
+                        }
+                        else if (_agentEverObserved && recentGraceful)
+                        {
+                            _paths.AppendLog("Watchdog", "检测到 Agent 退出，但 3 分钟内存在合法退出标记，已跳过告警。");
                         }
 
                         if (!string.IsNullOrEmpty(agentPath) && File.Exists(agentPath))

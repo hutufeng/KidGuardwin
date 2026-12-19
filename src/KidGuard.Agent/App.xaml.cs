@@ -106,10 +106,10 @@ public partial class App : Application
         _syncTimer.Tick += async (_, _) => await SyncWithServiceAsync();
         _syncTimer.Start();
 
-        // 每 90 秒（可配置）反向检查 Windows 服务存活状态
+        // 反向检查 Windows 服务存活状态（服务未连接时加快到 30 秒，便于及时感知强杀并代发延时告警）
         _serviceWatchdogTimer = new DispatcherTimer
         {
-            Interval = TimeSpan.FromSeconds(_config.WatchdogIntervalSeconds)
+            Interval = TimeSpan.FromSeconds(Math.Min(30, _config.WatchdogIntervalSeconds))
         };
         _serviceWatchdogTimer.Tick += (_, _) => CheckServiceHealth();
         _serviceWatchdogTimer.Start();
@@ -277,9 +277,13 @@ public partial class App : Application
         if (_isExiting) return;
         if (_latestSnapshot?.Phase == GuardPhase.Maintenance || _settingsWindow?.IsInLocalMaintenance == true) return;
 
-        // 若服务正在运行则无需动作
-        if (Win32Security.IsWindowsServiceRunning(_config.ServiceName))
+        // 若服务尚未安装或正在运行，则无需报警
+        var svcState = ServiceManagerHelper.QueryStatus(_config.ServiceName);
+        if (svcState is WindowsServiceState.NotInstalled or WindowsServiceState.Running)
+        {
+            // 若服务已经恢复但仍有服务尚未消费的到期告警（极少见），不重复处理
             return;
+        }
 
         // 服务未运行：检查是否刚发生合法关机/注销/维护退出
         var now = DateTimeOffset.Now;
@@ -287,24 +291,74 @@ public partial class App : Application
         {
             var marker = AtomicJsonStore.LoadOrCreate(_paths.ExitMarkerPath, () => new GracefulExitMarker());
             if ((now - marker.MarkedAt) <= TimeSpan.FromMinutes(3))
+            {
+                _paths.AppendLog("Agent", $"检测到服务未运行，但存在近期合法退出标记（{marker.Reason}），跳过告警。");
                 return;
+            }
         }
 
-        _paths.AppendLog("Agent", $"反向看门狗检测到服务 {_config.ServiceName} 未运行，尝试启动…");
+        _paths.AppendLog("Agent", $"反向看门狗检测到服务 {_config.ServiceName} 未运行，尝试启动并挂起延时告警…");
         var started = Win32Security.TryStartWindowsService(_config.ServiceName);
-        if (!started)
-            return;
+        _paths.AppendLog("Agent", started ? "已触发启动服务。" : "尝试启动服务失败（可能权限不足或被禁用），仍挂起延时告警。");
 
-        // 写一条 2 分钟延时告警（防关机误报）
+        // 无论拉起成功或失败，都写入 2 分钟延时告警（避免静默漏报）
         var alerts = AtomicJsonStore.LoadOrCreate(_paths.DelayedAlertsPath, () => new System.Collections.Generic.List<DelayedAlert>());
-        alerts.Add(new DelayedAlert
+        var recentDup = alerts.Exists(a => a.Source == "KidGuard.Agent 反向看门狗" && (now - a.CreatedAt).TotalSeconds < 120);
+        if (!recentDup)
         {
-            Source = "KidGuard.Agent 反向看门狗",
-            Message = $"检测到服务 {_config.ServiceName} 异常停止，已尝试重新拉起。",
-            CreatedAt = now,
-            SendAfter = now.AddSeconds(_config.DelayedAlertGraceSeconds)
-        });
-        AtomicJsonStore.Save(_paths.DelayedAlertsPath, alerts);
+            alerts.Add(new DelayedAlert
+            {
+                Source = "KidGuard.Agent 反向看门狗",
+                Message = started
+                    ? $"检测到服务 {_config.ServiceName} 异常停止，已尝试重新拉起。"
+                    : $"检测到服务 {_config.ServiceName} 异常停止（且自动拉起失败，请及时检查）。",
+                CreatedAt = now,
+                SendAfter = now.AddSeconds(_config.DelayedAlertGraceSeconds)
+            });
+            AtomicJsonStore.Save(_paths.DelayedAlertsPath, alerts);
+        }
+
+        // 若服务仍未起来，检查并由 Agent 代发已到期的 2 分钟延时告警
+        _ = FlushLocalDelayedAlertsIfDueAsync(now);
+    }
+
+    private async Task FlushLocalDelayedAlertsIfDueAsync(DateTimeOffset now)
+    {
+        if (_isExiting) return;
+        if (_latestSnapshot?.Phase == GuardPhase.Maintenance || _settingsWindow?.IsInLocalMaintenance == true) return;
+
+        try
+        {
+            if (!File.Exists(_paths.DelayedAlertsPath)) return;
+            var alerts = AtomicJsonStore.LoadOrCreate(_paths.DelayedAlertsPath, () => new System.Collections.Generic.List<DelayedAlert>());
+            var due = alerts.FindAll(a => now >= a.SendAfter && a.CreatedAt >= Win32Security.GetSystemBootTime());
+            if (due.Count == 0) return;
+
+            var latestConfig = AppConfig.LoadOrDefault(_paths.ResolveConfigPathForLoad());
+            var notifier = new KidGuard.Core.Notifications.NotificationDispatcher(latestConfig);
+            if (!notifier.HasAnyConfiguredChannel) return;
+
+            var remaining = new System.Collections.Generic.List<DelayedAlert>(alerts);
+            foreach (var alert in due)
+            {
+                var title = $"[{latestConfig.DeviceName}] 异常终止/强杀告警";
+                var body = $"来源：{alert.Source}\n" +
+                           $"事件：{alert.Message}\n" +
+                           $"发生时间：{alert.CreatedAt:yyyy-MM-dd HH:mm:ss}\n" +
+                           $"确认说明：超过 {latestConfig.DelayedAlertGraceSeconds} 秒仍未关机/注销，判定为异常结束。";
+
+                var (ok, detail) = await notifier.SendToAllDetailedAsync(title, body);
+                _paths.AppendLog("AgentAlert", ok ? $"已代发延时告警：{alert.Message}" : $"代发延时告警失败：{detail}");
+                if (ok)
+                    remaining.RemoveAll(a => a.AlertId == alert.AlertId);
+            }
+
+            AtomicJsonStore.Save(_paths.DelayedAlertsPath, remaining);
+        }
+        catch (Exception ex)
+        {
+            _paths.AppendLog("AgentAlert", $"代发延时告警异常：{ex.Message}");
+        }
     }
 
     private void EnterMaintenanceCleanup()
