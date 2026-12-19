@@ -67,8 +67,20 @@ public sealed class NativeServiceHost
         _workerTask = Task.Run(() => _runAsync(_cts.Token));
 
         ReportStatus(SERVICE_RUNNING);
-        _workerTask.Wait();
+        try
+        {
+            // 最多等待 5 秒收尾，避免 HTTP 超时或管道读取阻塞导致服务停不下来
+            _workerTask.Wait(TimeSpan.FromSeconds(5));
+        }
+        catch
+        {
+            // 忽略停止收尾异常
+        }
+
         ReportStatus(SERVICE_STOPPED);
+        // 若后台任务仍未完全退出（如阻塞在第三方 HTTP 请求），确保进程干净退出
+        if (!_workerTask.IsCompleted)
+            Environment.Exit(0);
     }
 
     private int ControlHandlerEx(int control, int eventType, IntPtr eventData, IntPtr context)

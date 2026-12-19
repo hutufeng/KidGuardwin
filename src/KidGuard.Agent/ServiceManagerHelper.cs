@@ -121,7 +121,7 @@ public static class ServiceManagerHelper
     public static Task<(bool Success, string Message)> StopServiceAsync(string serviceName)
     {
         var defaultSddl = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
-        var cmd = $"sc.exe sdset \"{serviceName}\" \"{defaultSddl}\" | Out-Null; sc.exe stop \"{serviceName}\"; Start-Sleep -Seconds 2";
+        var cmd = $"sc.exe sdset \"{serviceName}\" \"{defaultSddl}\" | Out-Null; sc.exe stop \"{serviceName}\" | Out-Null; Start-Sleep -Seconds 3; Get-Process -Name 'KidGuard.Service' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue";
         return RunElevatedCommandAsync(cmd, "停止服务");
     }
 
@@ -134,7 +134,7 @@ public static class ServiceManagerHelper
         }
 
         var defaultSddl = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
-        var cmd = $"sc.exe sdset \"{serviceName}\" \"{defaultSddl}\" | Out-Null; sc.exe stop \"{serviceName}\" | Out-Null; Start-Sleep -Seconds 3; sc.exe delete \"{serviceName}\"; Unregister-ScheduledTask -TaskName 'KidGuardAgentLogon' -Confirm:$false -ErrorAction SilentlyContinue | Out-Null";
+        var cmd = $"sc.exe sdset \"{serviceName}\" \"{defaultSddl}\" | Out-Null; sc.exe stop \"{serviceName}\" | Out-Null; Start-Sleep -Seconds 3; Get-Process -Name 'KidGuard.Service' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; sc.exe delete \"{serviceName}\"; Unregister-ScheduledTask -TaskName 'KidGuardAgentLogon' -Confirm:$false -ErrorAction SilentlyContinue | Out-Null";
         return RunElevatedCommandAsync(cmd, "卸载服务");
     }
 

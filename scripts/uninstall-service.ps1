@@ -23,12 +23,29 @@ sc.exe sdset $ServiceName $defaultSddl 2>$null | Out-Null
 
 Write-Host "Stopping service $ServiceName ..." -ForegroundColor Cyan
 sc.exe stop $ServiceName 2>$null | Out-Null
-Start-Sleep -Seconds 3
+
+# Wait up to 8 seconds for service to stop cleanly
+for ($i = 0; $i -lt 8; $i++) {
+    $q = sc.exe query $ServiceName 2>$null
+    if ($LASTEXITCODE -ne 0 -or ($q -match "STOPPED")) { break }
+    Start-Sleep -Seconds 1
+}
+
+# Clean up any leftover service process so uninstall does not leave zombies
+$leftover = Get-Process -Name "KidGuard.Service" -ErrorAction SilentlyContinue
+if ($leftover) {
+    Write-Host "Force closing remaining KidGuard.Service process..." -ForegroundColor Yellow
+    $leftover | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1
+}
 
 Write-Host "Deleting service $ServiceName ..." -ForegroundColor Cyan
 sc.exe delete $ServiceName | Out-Null
 if ($LASTEXITCODE -ne 0) {
-    throw "Failed to delete service $ServiceName (code $LASTEXITCODE)."
+    $check = sc.exe query $ServiceName 2>$null
+    if ($LASTEXITCODE -ne 1060) {
+        throw "Failed to delete service $ServiceName (code $LASTEXITCODE)."
+    }
 }
 
 # Remove logon scheduled task if present
