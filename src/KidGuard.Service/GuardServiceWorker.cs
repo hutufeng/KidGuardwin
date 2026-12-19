@@ -18,6 +18,7 @@ public sealed class GuardServiceWorker
     private readonly SessionEngine _engine;
     private readonly bool _isConsoleMode;
     private volatile bool _isShuttingDown;
+    private volatile bool _agentEverObserved;
     private string _lastUserLocalAppData = string.Empty;
 
     public AppConfig Config => _config;
@@ -139,6 +140,7 @@ public sealed class GuardServiceWorker
                 return new IpcResponse { Success = true, Snapshot = _engine.GetSnapshot(now) };
 
             case IpcCommands.Heartbeat:
+                _agentEverObserved = true;
                 _engine.RecordUsageDelta(req.UsageDelta, req.UserLocalAppData);
                 return new IpcResponse { Success = true, Snapshot = _engine.GetSnapshot(now) };
 
@@ -235,14 +237,18 @@ public sealed class GuardServiceWorker
                 if (!_isShuttingDown && snap.Phase != GuardPhase.Maintenance)
                 {
                     var agentRunning = Win32Security.IsProcessRunning("KidGuard.Agent");
-                    if (!agentRunning)
+                    if (agentRunning)
+                    {
+                        _agentEverObserved = true;
+                    }
+                    else
                     {
                         var recentGraceful = _engine.HasRecentGracefulExit(TimeSpan.FromMinutes(3), now);
                         var agentPath = ResolveAgentExePath();
 
-                        if (!recentGraceful)
+                        // 仅在确认 Agent 曾运行过且中途异常消失时，才挂起 2 分钟延时告警（避免开机首次拉起误报）
+                        if (_agentEverObserved && !recentGraceful)
                         {
-                            // 先挂起 2 分钟延时告警（避免关机/注销误报）
                             _engine.ScheduleDelayedAlert(
                                 "KidGuard.Service 看门狗",
                                 "检测到桌面代理 KidGuard.Agent 异常结束，已尝试自动拉起。",
