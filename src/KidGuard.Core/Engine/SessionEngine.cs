@@ -350,6 +350,56 @@ public sealed class SessionEngine
         }
     }
 
+    /// <summary>
+    /// 通过维护验证码后取消当前申请/正在计时的会话，直接回到未授权状态以便重新申请。
+    /// </summary>
+    public async Task<(bool Success, string Message)> CancelActiveOrPendingSessionAsync(DateTimeOffset now, CancellationToken ct = default)
+    {
+        int? prevMinutes = null;
+        string prevReason = string.Empty;
+        bool hadPending;
+
+        lock (_lock)
+        {
+            if (_state.CurrentSession is not null)
+            {
+                prevMinutes = _state.CurrentSession.GrantedMinutes;
+                prevReason = _state.CurrentSession.Reason;
+                _state.CurrentSession = null;
+            }
+
+            hadPending = _state.PendingRequest is not null;
+            if (hadPending && !prevMinutes.HasValue)
+            {
+                prevMinutes = _state.PendingRequest!.RequestedMinutes;
+                prevReason = _state.PendingRequest.Reason;
+            }
+
+            _state.PendingRequest = null;
+            _state.Phase = GuardPhase.Unauthorized;
+            _state.MaintenanceStartedAt = null;
+            _state.LastUnauthWarnAt = now;
+            _state.LastExpireWarnAt = null;
+            _statusMessage = "已取消原申请，请重新选择时长并提交。";
+            SaveStateLocked();
+        }
+
+        AtomicJsonStore.TryDelete(_paths.ExitMarkerPath);
+
+        if (prevMinutes.HasValue || hadPending)
+        {
+            await _notifier.SendToAllAsync(
+                $"[{_config.DeviceName}] 已取消本次使用申请",
+                $"原申请时长：{prevMinutes?.ToString() ?? "未知"} 分钟\n原说明：{(string.IsNullOrWhiteSpace(prevReason) ? "未填写" : prevReason)}\n操作方式：维护验证码取消（可重新申请）\n时间：{now:yyyy-MM-dd HH:mm:ss}",
+                ct);
+            _paths.AppendLog("Engine", $"已通过维护验证码取消原申请（{prevMinutes} 分钟），切回未授权状态。");
+            return (true, "已取消原申请并恢复监控，现在可以重新申请。");
+        }
+
+        _paths.AppendLog("Engine", "当前无活动申请，已重置为未授权状态。");
+        return (true, "当前没有进行中的申请，已切回未授权状态。");
+    }
+
     /// <summary>接收来自桌面代理的前台使用时长与浏览器标题停留时长增量</summary>
     public void RecordUsageDelta(UsageDeltaPayload? delta, string? userLocalAppData)
     {

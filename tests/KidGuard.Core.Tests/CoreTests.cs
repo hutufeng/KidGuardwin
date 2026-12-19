@@ -277,4 +277,42 @@ public sealed class CoreTests : IDisposable
         Assert.True(resp!.Success);
         Assert.Equal("pong", resp.Message);
     }
+
+    [Fact]
+    public async Task SessionEngine_CancelActiveOrPendingSession_FromMaintenance_ResetsToUnauthorizedAndNotifies()
+    {
+        var paths = new KidGuardPaths(Path.Combine(_tempRoot, "cancel_session"));
+        var notifier = new FakeNotifier { SupportsRemoteApproval = false, Online = true };
+        var engine = new SessionEngine(paths, new AppConfig(), notifier);
+        var t0 = DateTimeOffset.Now;
+
+        // 先申请 60 分钟（填错了）
+        var (accepted, _) = await engine.SubmitTimeRequestAsync(60, "填错时长", null, t0);
+        Assert.True(accepted);
+        Assert.Equal(GuardPhase.Active, engine.GetSnapshot(t0).Phase);
+
+        // 通过 4 位 OTP 进入维护模式
+        var (otpOk, _) = await engine.RequestMaintenanceOtpAsync(t0.AddSeconds(10));
+        Assert.True(otpOk);
+        var otpMsg = notifier.Sent.Last().Body;
+        var match = System.Text.RegularExpressions.Regex.Match(otpMsg, @"\d{4}");
+        Assert.True(match.Success);
+        Assert.True(engine.VerifyOtpAndEnterMaintenance(match.Value, t0.AddSeconds(15)).Success);
+        Assert.Equal(GuardPhase.Maintenance, engine.GetSnapshot(t0.AddSeconds(16)).Phase);
+
+        // 在维护模式下取消原申请以便重新申请
+        var (cancelled, _) = await engine.CancelActiveOrPendingSessionAsync(t0.AddSeconds(20));
+        Assert.True(cancelled);
+
+        var snap = engine.GetSnapshot(t0.AddSeconds(21));
+        Assert.Equal(GuardPhase.Unauthorized, snap.Phase);
+        Assert.Equal(0, snap.GrantedMinutes);
+        Assert.Equal(0, snap.RemainingSeconds);
+        Assert.Contains(notifier.Sent, m => m.Title.Contains("已取消本次使用申请"));
+
+        // 可立即重新申请正确时长（如 30 分钟）
+        var (reAccepted, _) = await engine.SubmitTimeRequestAsync(30, "修正为30分钟", null, t0.AddSeconds(25));
+        Assert.True(reAccepted);
+        Assert.Equal(30, engine.GetSnapshot(t0.AddSeconds(26)).GrantedMinutes);
+    }
 }

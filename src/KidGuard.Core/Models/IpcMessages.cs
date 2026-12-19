@@ -34,4 +34,5 @@ public static class IpcCommands
     public const string NotifyGracefulExit = "graceful_exit";
     public const string RequestShutdown = "request_shutdown";
     public const string CancelPendingRequest = "cancel_pending";
+    public const string CancelActiveSession = "cancel_active_session";
 }

@@ -16,6 +16,7 @@ public partial class MaintenanceWindow : Window
     private readonly AppConfig _config;
     private readonly KidGuardPaths _paths;
     private readonly Func<Task> _onResumeMonitor;
+    private readonly Func<Task> _onCancelAndReapply;
     private readonly Action _onQuitAgent;
 
     private WindowsServiceState _serviceState = WindowsServiceState.Unknown;
@@ -27,6 +28,7 @@ public partial class MaintenanceWindow : Window
         KidGuardPaths paths,
         bool isLocalMode,
         Func<Task> onResumeMonitor,
+        Func<Task> onCancelAndReapply,
         Action onQuitAgent)
     {
         InitializeComponent();
@@ -34,12 +36,14 @@ public partial class MaintenanceWindow : Window
         _config = config;
         _paths = paths;
         _onResumeMonitor = onResumeMonitor;
+        _onCancelAndReapply = onCancelAndReapply;
         _onQuitAgent = onQuitAgent;
 
         ModeBannerText.Text = isLocalMode
             ? "无服务模式验证通过：已进入本地维护模式，可在此安装/管理服务或退出软件。"
-            : "维护验证已通过：已暂停提醒与看门狗保护，可在此管理服务或退出软件。";
+            : "维护验证已通过：已暂停提醒与看门狗保护，可在此取消当前申请、管理服务或退出软件。";
 
+        CancelSessionBtn.Visibility = isLocalMode ? Visibility.Collapsed : Visibility.Visible;
         RefreshServiceStatus();
     }
 
@@ -137,6 +141,22 @@ public partial class MaintenanceWindow : Window
         RefreshServiceStatus();
         ServiceFeedbackText.Foreground = new SolidColorBrush(Color.FromRgb(100, 116, 139));
         ServiceFeedbackText.Text = $"已刷新状态（{DateTime.Now:HH:mm:ss}）。";
+    }
+
+    private async void CancelSessionBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var confirm = MessageBox.Show(
+            this,
+            "确认取消当前的使用申请/计时，并立即重新打开申请窗口吗？",
+            "取消申请确认",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+        if (confirm != MessageBoxResult.Yes)
+            return;
+
+        CancelSessionBtn.IsEnabled = false;
+        await _onCancelAndReapply();
+        Close();
     }
 
     private async void ResumeMonitorBtn_Click(object sender, RoutedEventArgs e)

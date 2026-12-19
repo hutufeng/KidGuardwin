@@ -17,11 +17,23 @@
 
         <!-- 顶部提示 -->
         <Border Grid.Row="0" Background="#ECFDF5" BorderBrush="#A7F3D0" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,12">
-            <TextBlock x:Name="ModeBannerText"
-                       Text="维护验证已通过：已暂停提醒与看门狗保护，可安全管理服务或退出软件。"
-                       TextWrapping="Wrap"
-                       FontSize="12.5"
-                       Foreground="#065F46"/>
+            <StackPanel>
+                <TextBlock x:Name="ModeBannerText"
+                           Text="维护验证已通过：已暂停提醒与看门狗保护，可安全管理服务或退出软件。"
+                           TextWrapping="Wrap"
+                           FontSize="12.5"
+                           Foreground="#065F46"/>
+                <Button x:Name="CancelSessionBtn"
+                        Content="取消当前申请并重新申请"
+                        HorizontalAlignment="Left"
+                        Margin="0,10,0,0"
+                        Padding="12,6"
+                        Background="#FFFBEB"
+                        BorderBrush="#FCD34D"
+                        Foreground="#92400E"
+                        FontWeight="SemiBold"
+                        Click="CancelSessionBtn_Click"/>
+            </StackPanel>
         </Border>
 
         <!-- Windows 服务管理 -->

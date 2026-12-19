@@ -52,4 +52,7 @@ public sealed class AgentClient
 
     public Task<IpcResponse?> CancelPendingAsync()
         => SendAsync(IpcCommands.CancelPendingRequest);
+
+    public Task<IpcResponse?> CancelActiveSessionAsync()
+        => SendAsync(IpcCommands.CancelActiveSession);
 }

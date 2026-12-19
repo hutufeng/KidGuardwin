@@ -19,6 +19,7 @@ public partial class SettingsWindow : Window
     private readonly KidGuardPaths _paths;
     private readonly Action _onEnterMaintenance;
     private readonly Action _onExitMaintenance;
+    private readonly Func<Task> _onShowPromptForReapply;
     private readonly OtpManager _localOtp;
 
     private GuardPhase? _currentPhase;
@@ -32,7 +33,8 @@ public partial class SettingsWindow : Window
         AppConfig config,
         KidGuardPaths paths,
         Action onEnterMaintenance,
-        Action onExitMaintenance)
+        Action onExitMaintenance,
+        Func<Task> onShowPromptForReapply)
     {
         InitializeComponent();
         _client = client;
@@ -40,6 +42,7 @@ public partial class SettingsWindow : Window
         _paths = paths;
         _onEnterMaintenance = onEnterMaintenance;
         _onExitMaintenance = onExitMaintenance;
+        _onShowPromptForReapply = onShowPromptForReapply;
         _localOtp = new OtpManager(
             config.OtpValidMinutes,
             config.OtpCooldownSeconds,
@@ -196,6 +199,7 @@ public partial class SettingsWindow : Window
             _paths,
             isLocalMode,
             ResumeMonitorAsync,
+            CancelActiveAndReapplyAsync,
             QuitAgent);
         _maintenanceWindow.Closed += (_, _) => _maintenanceWindow = null;
         _maintenanceWindow.Show();
@@ -220,6 +224,27 @@ public partial class SettingsWindow : Window
         MaintenanceFeedback.Foreground = new SolidColorBrush(Color.FromRgb(22, 163, 74));
         MaintenanceFeedback.Text = "已退出本地维护模式。";
         SetDisconnectedState();
+    }
+
+    private async Task CancelActiveAndReapplyAsync()
+    {
+        _localMaintenance = false;
+        var resp = await _client.CancelActiveSessionAsync();
+        _onExitMaintenance();
+
+        if (resp?.Success == true)
+        {
+            MaintenanceFeedback.Foreground = new SolidColorBrush(Color.FromRgb(22, 163, 74));
+            MaintenanceFeedback.Text = resp.Message;
+            if (resp.Snapshot is not null)
+                UpdateSnapshot(resp.Snapshot);
+            Hide();
+            await _onShowPromptForReapply();
+            return;
+        }
+
+        MaintenanceFeedback.Foreground = new SolidColorBrush(Color.FromRgb(220, 38, 38));
+        MaintenanceFeedback.Text = resp?.Message ?? "取消申请失败，请检查服务连接。";
     }
 
     private async void QuitAgent()

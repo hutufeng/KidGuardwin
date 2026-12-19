@@ -169,6 +169,12 @@ public sealed class GuardServiceWorker
                 _engine.CancelPendingRequest();
                 return new IpcResponse { Success = true, Message = "已取消申请", Snapshot = _engine.GetSnapshot(now) };
 
+            case IpcCommands.CancelActiveSession:
+            {
+                var (ok, msg) = await _engine.CancelActiveOrPendingSessionAsync(now, ct);
+                return new IpcResponse { Success = ok, Message = msg, Snapshot = _engine.GetSnapshot(now) };
+            }
+
             case IpcCommands.RequestOtp:
             {
                 var (ok, msg) = await _engine.RequestMaintenanceOtpAsync(now, ct);

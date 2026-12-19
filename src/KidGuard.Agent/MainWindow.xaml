@@ -35,7 +35,7 @@
         </StackPanel>
 
         <!-- 预设时长 + 自定义时长 -->
-        <StackPanel Grid.Row="1" Margin="0,0,0,12">
+        <StackPanel x:Name="DurationSection" Grid.Row="1" Margin="0,0,0,12">
             <TextBlock Text="使用时长" FontSize="13" FontWeight="SemiBold" Foreground="#1E293B" Margin="0,0,0,6"/>
             <WrapPanel x:Name="PresetPanel" Margin="0,0,0,8"/>
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -57,7 +57,7 @@
         </StackPanel>
 
         <!-- 说明 -->
-        <StackPanel Grid.Row="2" Margin="0,0,0,10">
+        <StackPanel x:Name="ReasonSection" Grid.Row="2" Margin="0,0,0,10">
             <TextBlock Text="使用说明（可选）" FontSize="13" FontWeight="SemiBold" Foreground="#1E293B" Margin="0,0,0,6"/>
             <TextBox x:Name="ReasonBox"
                      Height="60"

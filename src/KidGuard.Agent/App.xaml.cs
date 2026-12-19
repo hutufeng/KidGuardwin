@@ -80,7 +80,17 @@ public partial class App : Application
 
         InitializeTrayIcon();
         _promptWindow = new MainWindow(_client, HandleShutdownRequested);
-        _settingsWindow = new SettingsWindow(_client, _config, _paths, EnterMaintenanceCleanup, RestoreDaclIfNeeded);
+        _settingsWindow = new SettingsWindow(
+            _client,
+            _config,
+            _paths,
+            EnterMaintenanceCleanup,
+            RestoreDaclIfNeeded,
+            async () =>
+            {
+                await SyncWithServiceAsync();
+                ShowPromptWindow();
+            });
 
         // 每 2 秒采样一次前台窗口与浏览器标题停留时长
         _sampleTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
@@ -202,11 +212,22 @@ public partial class App : Application
         }
     }
 
-    private void ShowPromptWindow()
+    private async void ShowPromptWindow()
     {
         if (_promptWindow is null) return;
-        if (_latestSnapshot is not null)
+
+        // 打开前主动拉取一次最新状态，避免看到几秒前的旧界面
+        var resp = await _client.SendAsync(IpcCommands.GetSnapshot);
+        if (resp?.Snapshot is not null)
+        {
+            _latestSnapshot = resp.Snapshot;
             _promptWindow.UpdateSnapshot(_latestSnapshot);
+            _settingsWindow?.UpdateSnapshot(_latestSnapshot);
+        }
+        else if (_latestSnapshot is not null)
+        {
+            _promptWindow.UpdateSnapshot(_latestSnapshot);
+        }
 
         if (!_promptWindow.IsVisible)
             _promptWindow.Show();
