@@ -23,8 +23,7 @@ public partial class SettingsWindow : Window
 
     private GuardPhase? _currentPhase;
     private bool _localMaintenance;
-    private WindowsServiceState _serviceState = WindowsServiceState.Unknown;
-    private bool _serviceBusy;
+    private MaintenanceWindow? _maintenanceWindow;
 
     public bool IsInLocalMaintenance => _localMaintenance;
 
@@ -46,12 +45,6 @@ public partial class SettingsWindow : Window
             config.OtpCooldownSeconds,
             config.OtpMaxAttempts,
             config.OtpLockoutMinutes);
-
-        IsVisibleChanged += (_, _) =>
-        {
-            if (IsVisible) RefreshServiceStatus();
-        };
-        RefreshServiceStatus();
     }
 
     public void UpdateSnapshot(ServiceSnapshot snapshot)
@@ -74,9 +67,7 @@ public partial class SettingsWindow : Window
         QueueText.Text = $"待补报记录：{snapshot.PendingReportCount} 条 | 待确认延时告警：{snapshot.PendingDelayedAlertCount} 条";
 
         var inMaintenance = snapshot.Phase == GuardPhase.Maintenance || _localMaintenance;
-        ExitMaintenanceBtn.Visibility = inMaintenance ? Visibility.Visible : Visibility.Collapsed;
-        QuitAgentBtn.Visibility = inMaintenance ? Visibility.Visible : Visibility.Collapsed;
-        UpdateServiceButtonStates();
+        OpenMaintenanceBtn.Visibility = inMaintenance ? Visibility.Visible : Visibility.Collapsed;
     }
 
     public void SetDisconnectedState()
@@ -84,153 +75,9 @@ public partial class SettingsWindow : Window
         _currentPhase = null;
         PhaseText.Text = _localMaintenance
             ? "当前状态：本地维护模式（服务未连接）"
-            : "当前状态：无服务模式（未连接到守护服务，仍可使用 4 位验证码测试与维护）";
-        RemainingText.Text = "提示：可在下方安装并启动服务，或直接点击「获取 4 位维护验证码」测试通知通道。";
-        ExitMaintenanceBtn.Visibility = _localMaintenance ? Visibility.Visible : Visibility.Collapsed;
-        QuitAgentBtn.Visibility = _localMaintenance ? Visibility.Visible : Visibility.Collapsed;
-        UpdateServiceButtonStates();
-    }
-
-    public void RefreshServiceStatus()
-    {
-        _serviceState = ServiceManagerHelper.QueryStatus(_config.ServiceName);
-        var daclLabel = _config.EnableDaclProtection ? "DACL 加固：开启" : "DACL 加固：关闭";
-        ServiceStatusText.Text = $"服务名：{_config.ServiceName} | 状态：{ServiceManagerHelper.DescribeState(_serviceState)} | {daclLabel}";
-        UpdateServiceButtonStates();
-    }
-
-    private void UpdateServiceButtonStates()
-    {
-        var installed = _serviceState != WindowsServiceState.NotInstalled;
-        var running = _serviceState == WindowsServiceState.Running;
-        var inMaintenance = _currentPhase == GuardPhase.Maintenance || _localMaintenance;
-
-        // 服务正在运行且尚未通过 4 位 OTP 进入维护模式时，隐藏安装/更新/启动/停止/卸载按钮
-        var lockedByProtection = running && _currentPhase.HasValue && !inMaintenance;
-
-        // 首次未安装或已进入维护模式时显示「安装/更新服务」
-        InstallServiceBtn.Content = installed ? "重新安装/更新服务" : "安装并启动服务";
-        InstallServiceBtn.Visibility = (!installed || inMaintenance || !running) && !lockedByProtection
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-
-        // 仅在已安装且未运行时显示「启动服务」
-        StartServiceBtn.Visibility = (installed && !running && !lockedByProtection)
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-
-        // 「停止服务」「卸载服务」仅在维护模式下可见（防止未验证前误操作或被小孩看到）
-        StopServiceBtn.Visibility = (inMaintenance && running)
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-
-        UninstallServiceBtn.Visibility = (inMaintenance && installed)
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-
-        // 配置目录入口同样在未安装或维护模式下可见
-        OpenDataDirBtn.Visibility = (!installed || inMaintenance)
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-
-        if (_serviceBusy)
-        {
-            InstallServiceBtn.IsEnabled = false;
-            StartServiceBtn.IsEnabled = false;
-            StopServiceBtn.IsEnabled = false;
-            UninstallServiceBtn.IsEnabled = false;
-            return;
-        }
-
-        InstallServiceBtn.IsEnabled = true;
-        StartServiceBtn.IsEnabled = true;
-        StopServiceBtn.IsEnabled = true;
-        UninstallServiceBtn.IsEnabled = true;
-
-        ServiceHintText.Text = lockedByProtection
-            ? "服务运行保护中：停止、更新、卸载及配置目录入口已隐藏，请先在上方通过 4 位验证码进入维护模式。"
-            : !installed
-                ? "首次使用请先打开配置目录配置 config.json，再点击「安装并启动服务」（会弹出管理员 UAC 确认框）。"
-                : "说明：安装/启动/停止/卸载会弹出 Windows 管理员授权确认框（UAC）；数据目录不会随卸载删除。";
-    }
-
-    private async Task ExecuteServiceActionAsync(Func<Task<(bool Success, string Message)>> action, string workingText)
-    {
-        _serviceBusy = true;
-        UpdateServiceButtonStates();
-        ServiceFeedbackText.Foreground = new SolidColorBrush(Color.FromRgb(37, 99, 235));
-        ServiceFeedbackText.Text = workingText;
-
-        var (ok, msg) = await action();
-
-        _serviceBusy = false;
-        ServiceFeedbackText.Foreground = ok
-            ? new SolidColorBrush(Color.FromRgb(22, 163, 74))
-            : new SolidColorBrush(Color.FromRgb(220, 38, 38));
-        ServiceFeedbackText.Text = msg;
-
-        RefreshServiceStatus();
-    }
-
-    private async void InstallServiceBtn_Click(object sender, RoutedEventArgs e)
-    {
-        await ExecuteServiceActionAsync(
-            () => ServiceManagerHelper.InstallAndStartAsync(_config.ServiceName, _config.EnableDaclProtection, _paths.RootDir),
-            "正在请求管理员权限安装并启动服务…");
-    }
-
-    private async void StartServiceBtn_Click(object sender, RoutedEventArgs e)
-    {
-        await ExecuteServiceActionAsync(
-            () => ServiceManagerHelper.StartServiceAsync(_config.ServiceName),
-            "正在启动服务…");
-    }
-
-    private async void StopServiceBtn_Click(object sender, RoutedEventArgs e)
-    {
-        await ExecuteServiceActionAsync(
-            async () =>
-            {
-                await _client.NotifyGracefulExitAsync("设置页手动停止服务");
-                return await ServiceManagerHelper.StopServiceAsync(_config.ServiceName);
-            },
-            "正在停止服务…");
-    }
-
-    private async void UninstallServiceBtn_Click(object sender, RoutedEventArgs e)
-    {
-        var confirm = MessageBox.Show(
-            this,
-            $"确认卸载 Windows 服务「{_config.ServiceName}」吗？\n\n配置与日志目录（{_paths.RootDir}）将会保留。",
-            "卸载确认",
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Warning);
-        if (confirm != MessageBoxResult.Yes)
-            return;
-
-        await ExecuteServiceActionAsync(
-            async () =>
-            {
-                await _client.NotifyGracefulExitAsync("设置页卸载服务");
-                return await ServiceManagerHelper.UninstallServiceAsync(_config.ServiceName, _paths.RootDir);
-            },
-            "正在请求管理员权限卸载服务…");
-    }
-
-    private void OpenDataDirBtn_Click(object sender, RoutedEventArgs e)
-    {
-        var (ok, msg) = ServiceManagerHelper.OpenAppDirectory(_paths.RootDir);
-        ServiceFeedbackText.Foreground = ok
-            ? new SolidColorBrush(Color.FromRgb(22, 163, 74))
-            : new SolidColorBrush(Color.FromRgb(220, 38, 38));
-        ServiceFeedbackText.Text = msg;
-    }
-
-    private void RefreshServiceBtn_Click(object sender, RoutedEventArgs e)
-    {
-        RefreshServiceStatus();
-        ServiceFeedbackText.Foreground = new SolidColorBrush(Color.FromRgb(100, 116, 139));
-        ServiceFeedbackText.Text = $"已刷新状态（{DateTime.Now:HH:mm:ss}）。";
+            : "当前状态：无服务模式（未连接到守护服务）";
+        RemainingText.Text = "提示：通过上方 4 位验证码后，可打开独立窗口安装/管理服务或退出软件。";
+        OpenMaintenanceBtn.Visibility = _localMaintenance ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private async void SendOtpBtn_Click(object sender, RoutedEventArgs e)
@@ -250,7 +97,7 @@ public partial class SettingsWindow : Window
             return;
         }
 
-        // 无服务模式：直接复用本地 OtpManager + NotificationDispatcher 发送（同时便于测试通道配置）
+        // 无服务模式：直接复用本地 OtpManager + NotificationDispatcher 发送
         var (ok, msg) = await SendLocalOtpAsync();
         SendOtpBtn.IsEnabled = true;
         MaintenanceFeedback.Foreground = ok
@@ -304,17 +151,18 @@ public partial class SettingsWindow : Window
                 _onEnterMaintenance();
                 if (resp.Snapshot is not null)
                     UpdateSnapshot(resp.Snapshot);
+                OpenMaintenanceWindow(isLocalMode: false);
             }
             return;
         }
 
-        // 无服务模式：本地校验 4 位 OTP 并进入本地维护模式
+        // 无服务模式：本地校验 4 位 OTP
         var (valid, msg) = _localOtp.Verify(code, DateTimeOffset.Now);
         MaintenanceFeedback.Foreground = valid
             ? new SolidColorBrush(Color.FromRgb(22, 163, 74))
             : new SolidColorBrush(Color.FromRgb(220, 38, 38));
         MaintenanceFeedback.Text = valid
-            ? "[无服务模式] 验证通过，已进入本地维护模式（服务管理与退出按钮已解锁）。"
+            ? "[无服务模式] 验证通过，正在打开维护与服务管理窗口…"
             : $"[无服务模式] {msg}";
 
         if (valid)
@@ -323,10 +171,38 @@ public partial class SettingsWindow : Window
             OtpBox.Clear();
             _onEnterMaintenance();
             SetDisconnectedState();
+            OpenMaintenanceWindow(isLocalMode: true);
         }
     }
 
-    private async void ExitMaintenanceBtn_Click(object sender, RoutedEventArgs e)
+    private void OpenMaintenanceBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var inMaintenance = _currentPhase == GuardPhase.Maintenance || _localMaintenance;
+        if (!inMaintenance) return;
+        OpenMaintenanceWindow(isLocalMode: _localMaintenance && _currentPhase != GuardPhase.Maintenance);
+    }
+
+    private void OpenMaintenanceWindow(bool isLocalMode)
+    {
+        if (_maintenanceWindow is { IsLoaded: true })
+        {
+            _maintenanceWindow.Activate();
+            return;
+        }
+
+        _maintenanceWindow = new MaintenanceWindow(
+            _client,
+            _config,
+            _paths,
+            isLocalMode,
+            ResumeMonitorAsync,
+            QuitAgent);
+        _maintenanceWindow.Closed += (_, _) => _maintenanceWindow = null;
+        _maintenanceWindow.Show();
+        _maintenanceWindow.Activate();
+    }
+
+    private async Task ResumeMonitorAsync()
     {
         _localMaintenance = false;
         var resp = await _client.ExitMaintenanceAsync();
@@ -346,10 +222,10 @@ public partial class SettingsWindow : Window
         SetDisconnectedState();
     }
 
-    private async void QuitAgentBtn_Click(object sender, RoutedEventArgs e)
+    private async void QuitAgent()
     {
         _onEnterMaintenance();
-        await _client.NotifyGracefulExitAsync("维护模式手动退出");
+        await _client.NotifyGracefulExitAsync("维护窗口手动退出");
         Application.Current.Shutdown();
     }
 
