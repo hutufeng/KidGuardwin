@@ -86,6 +86,38 @@ public partial class SettingsWindow : Window
 
     private void UpdateServiceButtonStates()
     {
+        var installed = _serviceState != WindowsServiceState.NotInstalled;
+        var running = _serviceState == WindowsServiceState.Running;
+        var inMaintenance = _currentPhase == GuardPhase.Maintenance;
+
+        // 服务正在运行且尚未通过 4 位 OTP 进入维护模式时，隐藏安装/更新/启动/停止/卸载按钮
+        var lockedByProtection = running && _currentPhase.HasValue && !inMaintenance;
+
+        // 首次未安装或已进入维护模式时显示「安装/更新服务」
+        InstallServiceBtn.Content = installed ? "重新安装/更新服务" : "安装并启动服务";
+        InstallServiceBtn.Visibility = (!installed || inMaintenance || !running) && !lockedByProtection
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        // 仅在已安装且未运行时显示「启动服务」
+        StartServiceBtn.Visibility = (installed && !running && !lockedByProtection)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        // 「停止服务」「卸载服务」仅在维护模式下可见（防止未验证前误操作或被小孩看到）
+        StopServiceBtn.Visibility = (inMaintenance && running)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        UninstallServiceBtn.Visibility = (inMaintenance && installed)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        // 配置目录入口同样在未安装或维护模式下可见
+        OpenDataDirBtn.Visibility = (!installed || inMaintenance)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
         if (_serviceBusy)
         {
             InstallServiceBtn.IsEnabled = false;
@@ -95,22 +127,16 @@ public partial class SettingsWindow : Window
             return;
         }
 
-        var installed = _serviceState != WindowsServiceState.NotInstalled;
-        var running = _serviceState == WindowsServiceState.Running;
-        var inMaintenance = _currentPhase == GuardPhase.Maintenance;
+        InstallServiceBtn.IsEnabled = true;
+        StartServiceBtn.IsEnabled = true;
+        StopServiceBtn.IsEnabled = true;
+        UninstallServiceBtn.IsEnabled = true;
 
-        // 若服务正在运行且已连上并处于非维护模式，要求先通过 4 位 OTP 验证后再允许停止或卸载
-        var guardedByOtp = running && _currentPhase.HasValue && !inMaintenance;
-
-        InstallServiceBtn.Content = installed ? "重新安装/更新服务" : "安装并启动服务";
-        InstallServiceBtn.IsEnabled = !guardedByOtp;
-        StartServiceBtn.IsEnabled = installed && !running;
-        StopServiceBtn.IsEnabled = running && !guardedByOtp;
-        UninstallServiceBtn.IsEnabled = installed && !guardedByOtp;
-
-        ServiceHintText.Text = guardedByOtp
-            ? "安全提示：服务运行中，如需停止、更新或卸载，请先在上方通过 4 位维护验证码进入维护模式。"
-            : "说明：安装/启动/停止/卸载会弹出 Windows 管理员授权确认框（UAC）；数据目录不会随卸载删除。";
+        ServiceHintText.Text = lockedByProtection
+            ? "服务运行保护中：停止、更新、卸载及配置目录入口已隐藏，请先在上方通过 4 位验证码进入维护模式。"
+            : !installed
+                ? "首次使用请先打开配置目录配置 config.json，再点击「安装并启动服务」（会弹出管理员 UAC 确认框）。"
+                : "说明：安装/启动/停止/卸载会弹出 Windows 管理员授权确认框（UAC）；数据目录不会随卸载删除。";
     }
 
     private async Task ExecuteServiceActionAsync(Func<Task<(bool Success, string Message)>> action, string workingText)
