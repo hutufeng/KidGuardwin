@@ -6,6 +6,8 @@ using System.Windows.Media;
 using KidGuard.Core.Config;
 using KidGuard.Core.Engine;
 using KidGuard.Core.Models;
+using KidGuard.Core.Notifications;
+using KidGuard.Core.Security;
 using KidGuard.Core.Storage;
 
 namespace KidGuard.Agent;
@@ -17,10 +19,14 @@ public partial class SettingsWindow : Window
     private readonly KidGuardPaths _paths;
     private readonly Action _onEnterMaintenance;
     private readonly Action _onExitMaintenance;
+    private readonly OtpManager _localOtp;
 
     private GuardPhase? _currentPhase;
+    private bool _localMaintenance;
     private WindowsServiceState _serviceState = WindowsServiceState.Unknown;
     private bool _serviceBusy;
+
+    public bool IsInLocalMaintenance => _localMaintenance;
 
     public SettingsWindow(
         AgentClient client,
@@ -35,6 +41,11 @@ public partial class SettingsWindow : Window
         _paths = paths;
         _onEnterMaintenance = onEnterMaintenance;
         _onExitMaintenance = onExitMaintenance;
+        _localOtp = new OtpManager(
+            config.OtpValidMinutes,
+            config.OtpCooldownSeconds,
+            config.OtpMaxAttempts,
+            config.OtpLockoutMinutes);
 
         IsVisibleChanged += (_, _) =>
         {
@@ -62,7 +73,7 @@ public partial class SettingsWindow : Window
             : "剩余时间：--";
         QueueText.Text = $"待补报记录：{snapshot.PendingReportCount} 条 | 待确认延时告警：{snapshot.PendingDelayedAlertCount} 条";
 
-        var inMaintenance = snapshot.Phase == GuardPhase.Maintenance;
+        var inMaintenance = snapshot.Phase == GuardPhase.Maintenance || _localMaintenance;
         ExitMaintenanceBtn.Visibility = inMaintenance ? Visibility.Visible : Visibility.Collapsed;
         QuitAgentBtn.Visibility = inMaintenance ? Visibility.Visible : Visibility.Collapsed;
         UpdateServiceButtonStates();
@@ -71,8 +82,12 @@ public partial class SettingsWindow : Window
     public void SetDisconnectedState()
     {
         _currentPhase = null;
-        PhaseText.Text = "当前状态：未连接到守护服务";
-        RemainingText.Text = "提示：可在下方点击「安装并启动服务」或先启动 KidGuard.Service.exe --console。";
+        PhaseText.Text = _localMaintenance
+            ? "当前状态：本地维护模式（服务未连接）"
+            : "当前状态：无服务模式（未连接到守护服务，仍可使用 4 位验证码测试与维护）";
+        RemainingText.Text = "提示：可在下方安装并启动服务，或直接点击「获取 4 位维护验证码」测试通知通道。";
+        ExitMaintenanceBtn.Visibility = _localMaintenance ? Visibility.Visible : Visibility.Collapsed;
+        QuitAgentBtn.Visibility = _localMaintenance ? Visibility.Visible : Visibility.Collapsed;
         UpdateServiceButtonStates();
     }
 
@@ -88,7 +103,7 @@ public partial class SettingsWindow : Window
     {
         var installed = _serviceState != WindowsServiceState.NotInstalled;
         var running = _serviceState == WindowsServiceState.Running;
-        var inMaintenance = _currentPhase == GuardPhase.Maintenance;
+        var inMaintenance = _currentPhase == GuardPhase.Maintenance || _localMaintenance;
 
         // 服务正在运行且尚未通过 4 位 OTP 进入维护模式时，隐藏安装/更新/启动/停止/卸载按钮
         var lockedByProtection = running && _currentPhase.HasValue && !inMaintenance;
@@ -225,19 +240,44 @@ public partial class SettingsWindow : Window
         MaintenanceFeedback.Text = "正在发送 4 位验证码…";
 
         var resp = await _client.RequestOtpAsync();
-        SendOtpBtn.IsEnabled = true;
-
-        if (resp is null)
+        if (resp is not null)
         {
-            MaintenanceFeedback.Foreground = new SolidColorBrush(Color.FromRgb(220, 38, 38));
-            MaintenanceFeedback.Text = "无法连接守护服务，请先在下方安装并启动服务。";
+            SendOtpBtn.IsEnabled = true;
+            MaintenanceFeedback.Foreground = resp.Success
+                ? new SolidColorBrush(Color.FromRgb(22, 163, 74))
+                : new SolidColorBrush(Color.FromRgb(220, 38, 38));
+            MaintenanceFeedback.Text = resp.Message;
             return;
         }
 
-        MaintenanceFeedback.Foreground = resp.Success
+        // 无服务模式：直接复用本地 OtpManager + NotificationDispatcher 发送（同时便于测试通道配置）
+        var (ok, msg) = await SendLocalOtpAsync();
+        SendOtpBtn.IsEnabled = true;
+        MaintenanceFeedback.Foreground = ok
             ? new SolidColorBrush(Color.FromRgb(22, 163, 74))
             : new SolidColorBrush(Color.FromRgb(220, 38, 38));
-        MaintenanceFeedback.Text = resp.Message;
+        MaintenanceFeedback.Text = msg;
+    }
+
+    private async Task<(bool Success, string Message)> SendLocalOtpAsync()
+    {
+        var latestConfig = AppConfig.LoadOrDefault(_paths.ResolveConfigPathForLoad());
+        var notifier = new NotificationDispatcher(latestConfig);
+        if (!notifier.HasAnyConfiguredChannel)
+            return (false, $"[无服务模式] 未启用任何通知通道，请先编辑 {_paths.ConfigPath}。");
+
+        var (allowed, code, issueMsg) = _localOtp.IssueCode(DateTimeOffset.Now);
+        if (!allowed || code is null)
+            return (false, $"[无服务模式] {issueMsg}");
+
+        var (sent, detail) = await notifier.SendToAllDetailedAsync(
+            $"[{latestConfig.DeviceName}] 维护验证码（无服务模式）",
+            $"本次 4 位维护验证码：{code}\n有效期：{latestConfig.OtpValidMinutes} 分钟（用后即焚）\n如非家长本人操作，请忽略。");
+
+        _paths.AppendLog("AgentOTP", sent ? $"无服务模式验证码发送成功（{detail}）" : $"无服务模式验证码发送失败：{detail}");
+        return sent
+            ? (true, $"[无服务模式] 已发送 4 位维护验证码至 {notifier.EnabledChannelNames}（{latestConfig.OtpValidMinutes} 分钟内有效）。")
+            : (false, $"[无服务模式] 通知发送失败：{detail}");
     }
 
     private async void VerifyOtpBtn_Click(object sender, RoutedEventArgs e)
@@ -251,29 +291,44 @@ public partial class SettingsWindow : Window
         }
 
         var resp = await _client.VerifyOtpEnterMaintenanceAsync(code);
-        if (resp is null)
+        if (resp is not null)
         {
-            MaintenanceFeedback.Foreground = new SolidColorBrush(Color.FromRgb(220, 38, 38));
-            MaintenanceFeedback.Text = "无法连接守护服务。";
+            MaintenanceFeedback.Foreground = resp.Success
+                ? new SolidColorBrush(Color.FromRgb(22, 163, 74))
+                : new SolidColorBrush(Color.FromRgb(220, 38, 38));
+            MaintenanceFeedback.Text = resp.Message;
+
+            if (resp.Success)
+            {
+                OtpBox.Clear();
+                _onEnterMaintenance();
+                if (resp.Snapshot is not null)
+                    UpdateSnapshot(resp.Snapshot);
+            }
             return;
         }
 
-        MaintenanceFeedback.Foreground = resp.Success
+        // 无服务模式：本地校验 4 位 OTP 并进入本地维护模式
+        var (valid, msg) = _localOtp.Verify(code, DateTimeOffset.Now);
+        MaintenanceFeedback.Foreground = valid
             ? new SolidColorBrush(Color.FromRgb(22, 163, 74))
             : new SolidColorBrush(Color.FromRgb(220, 38, 38));
-        MaintenanceFeedback.Text = resp.Message;
+        MaintenanceFeedback.Text = valid
+            ? "[无服务模式] 验证通过，已进入本地维护模式（服务管理与退出按钮已解锁）。"
+            : $"[无服务模式] {msg}";
 
-        if (resp.Success)
+        if (valid)
         {
+            _localMaintenance = true;
             OtpBox.Clear();
             _onEnterMaintenance();
-            if (resp.Snapshot is not null)
-                UpdateSnapshot(resp.Snapshot);
+            SetDisconnectedState();
         }
     }
 
     private async void ExitMaintenanceBtn_Click(object sender, RoutedEventArgs e)
     {
+        _localMaintenance = false;
         var resp = await _client.ExitMaintenanceAsync();
         if (resp?.Success == true)
         {
@@ -282,7 +337,13 @@ public partial class SettingsWindow : Window
             MaintenanceFeedback.Text = resp.Message;
             if (resp.Snapshot is not null)
                 UpdateSnapshot(resp.Snapshot);
+            return;
         }
+
+        _onExitMaintenance();
+        MaintenanceFeedback.Foreground = new SolidColorBrush(Color.FromRgb(22, 163, 74));
+        MaintenanceFeedback.Text = "已退出本地维护模式。";
+        SetDisconnectedState();
     }
 
     private async void QuitAgentBtn_Click(object sender, RoutedEventArgs e)

@@ -249,7 +249,7 @@ public partial class App : Application
     private void CheckServiceHealth()
     {
         if (_isExiting) return;
-        if (_latestSnapshot?.Phase == GuardPhase.Maintenance) return;
+        if (_latestSnapshot?.Phase == GuardPhase.Maintenance || _settingsWindow?.IsInLocalMaintenance == true) return;
 
         // 若服务正在运行则无需动作
         if (Win32Security.IsWindowsServiceRunning(_config.ServiceName))
