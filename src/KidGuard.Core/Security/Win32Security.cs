@@ -115,6 +115,28 @@ public static class Win32Security
         return false;
     }
 
+    /// <summary>检查当前是否存在已登录用户的活跃桌面会话（用于开机未登录密码界面静音）</summary>
+    public static bool HasActiveLoggedInUserSession()
+    {
+        try
+        {
+            foreach (var sessionId in GetCandidateActiveSessionIds())
+            {
+                if (WTSQueryUserToken(sessionId, out var token))
+                {
+                    CloseHandle(token);
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            // 忽略查询异常
+        }
+
+        return false;
+    }
+
     private static List<uint> GetCandidateActiveSessionIds()
     {
         var ids = new List<uint>();

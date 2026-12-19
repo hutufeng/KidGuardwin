@@ -44,7 +44,9 @@ public sealed class GuardServiceWorker
             || reason.Contains("SHUTDOWN", StringComparison.OrdinalIgnoreCase))
         {
             _isShuttingDown = true;
-            _engine.FinalizeSessionForShutdown(DateTimeOffset.Now);
+            // 重启/关机时保留当前申请使用状态与结束时间（EndsAt），开机后自动延续；若已超时则自动结算报告
+            _engine.PersistStateForReboot();
+            _paths.AppendLog("Service", "关机/重启前已保存当前使用状态与剩余时间，开机后将继续延续。");
         }
 
         if (reason.Contains("注销", StringComparison.OrdinalIgnoreCase))
@@ -87,6 +89,10 @@ public sealed class GuardServiceWorker
         _engine.DetectPreviousAbnormalServiceExit(bootTime, now);
         _engine.PurgeStaleDelayedAlertsOnStartup(bootTime);
 
+        // 若服务启动时尚无已登录桌面用户（例如刚开机停在密码界面），先进入静音状态防止误发通知
+        if (!_isConsoleMode && !Win32Security.HasActiveLoggedInUserSession())
+            _engine.SetSessionSilent(true, "启动检测尚无已登录桌面用户");
+
         var tasks = new List<Task>
         {
             RunPipeServerLoopAsync(ct),
@@ -104,9 +110,7 @@ public sealed class GuardServiceWorker
         }
         finally
         {
-            if (_isShuttingDown)
-                _engine.FinalizeSessionForShutdown(DateTimeOffset.Now);
-
+            _engine.PersistStateForReboot();
             _paths.AppendLog("Service", "KidGuard 服务已停止。");
         }
     }
@@ -168,6 +172,7 @@ public sealed class GuardServiceWorker
 
             case IpcCommands.Heartbeat:
                 _agentEverObserved = true;
+                _engine.SetSessionSilent(false, "收到桌面代理心跳");
                 _engine.RecordUsageDelta(req.UsageDelta, req.UserLocalAppData);
                 return new IpcResponse { Success = true, Snapshot = _engine.GetSnapshot(now) };
 

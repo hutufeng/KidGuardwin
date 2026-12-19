@@ -256,6 +256,36 @@ public sealed class CoreTests : IDisposable
     }
 
     [Fact]
+    public async Task SessionEngine_Reboot_PreservesActiveSessionAndElapsedUsage_AndSettlesIfExpired()
+    {
+        var paths = new KidGuardPaths(Path.Combine(_tempRoot, "reboot_keep"));
+        var notifier = new FakeNotifier { Online = true };
+        var engine = new SessionEngine(paths, new AppConfig(), notifier);
+        var t0 = new DateTimeOffset(2026, 12, 19, 15, 0, 0, TimeSpan.FromHours(8));
+
+        // 申请 60 分钟并使用 15 分钟记录了软件时长
+        await engine.SubmitTimeRequestAsync(60, "上网课", null, t0);
+        engine.RecordUsageDelta(new UsageDeltaPayload
+        {
+            AppSeconds = new Dictionary<string, int> { ["msedge"] = 900 }
+        }, null);
+        engine.PersistStateForReboot();
+
+        // 模拟电脑重启（花 3 分钟，15:18 开机）：重新加载 state.json
+        var afterReboot = new SessionEngine(paths, new AppConfig(), notifier);
+        var snap = afterReboot.GetSnapshot(t0.AddMinutes(18));
+        Assert.Equal(GuardPhase.Active, snap.Phase);
+        Assert.Equal(60, snap.GrantedMinutes);
+        Assert.Equal(42 * 60, snap.RemainingSeconds);
+
+        // 若关机到超过原结束时间才开机（16:05）：自动结算并推送含之前记录的报告
+        notifier.Sent.Clear();
+        await afterReboot.TickAsync(t0.AddMinutes(65));
+        Assert.Equal(GuardPhase.Unauthorized, afterReboot.GetSnapshot(t0.AddMinutes(65)).Phase);
+        Assert.Contains(notifier.Sent, m => m.Title.Contains("本次使用统计报告") && m.Body.Contains("msedge"));
+    }
+
+    [Fact]
     public void BrowserHistoryReader_AggregatesDomainsWithVisitDurationAndTitleFallback_AndDeletesTempCopy()
     {
         var dbPath = Path.Combine(_tempRoot, "History");

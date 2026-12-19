@@ -109,6 +109,15 @@ public sealed class SessionEngine
         }
     }
 
+    /// <summary>关机/重启前仅确保当前会话状态原子落盘（保留 Active 状态、已记录时长与结束时间，重启后继续计时）</summary>
+    public void PersistStateForReboot()
+    {
+        lock (_lock)
+        {
+            SaveStateLocked();
+        }
+    }
+
     /// <summary>若存在活动会话且因关机/注销结束，先结算并入队待补报，等下次开机联网送达后自动清理</summary>
     public void FinalizeSessionForShutdown(DateTimeOffset now)
     {
