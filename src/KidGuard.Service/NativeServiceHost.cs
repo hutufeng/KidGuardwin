@@ -16,6 +16,7 @@ public sealed class NativeServiceHost
     private IntPtr _statusHandle;
     private SERVICE_STATUS _status;
     private CancellationTokenSource? _cts;
+    private ManualResetEventSlim? _stopEvent;
     private ServiceMainDelegate? _serviceMainKeepAlive;
     private HandlerExDelegate? _handlerKeepAlive;
     private Task? _workerTask;
@@ -64,12 +65,17 @@ public sealed class NativeServiceHost
         ReportStatus(SERVICE_START_PENDING);
 
         _cts = new CancellationTokenSource();
+        _stopEvent = new ManualResetEventSlim(false);
         _workerTask = Task.Run(() => _runAsync(_cts.Token));
 
         ReportStatus(SERVICE_RUNNING);
+
+        // 正常运行时持续等待停止信号（绝不能用带超时的 _workerTask.Wait，否则启动 5 秒后会自杀！）
+        _stopEvent.Wait();
+
         try
         {
-            // 最多等待 5 秒收尾，避免 HTTP 超时或管道读取阻塞导致服务停不下来
+            // 仅在收到停止/关机信号后，最多等待 5 秒收尾，避免 HTTP 超时或管道阻塞导致卡在 STOP_PENDING
             _workerTask.Wait(TimeSpan.FromSeconds(5));
         }
         catch
@@ -78,7 +84,6 @@ public sealed class NativeServiceHost
         }
 
         ReportStatus(SERVICE_STOPPED);
-        // 若后台任务仍未完全退出（如阻塞在第三方 HTTP 请求），确保进程干净退出
         if (!_workerTask.IsCompleted)
             Environment.Exit(0);
     }
@@ -90,18 +95,21 @@ public sealed class NativeServiceHost
             case SERVICE_CONTROL_STOP:
                 ReportStatus(SERVICE_STOP_PENDING);
                 _cts?.Cancel();
+                _stopEvent?.Set();
                 return NO_ERROR;
 
             case SERVICE_CONTROL_PRESHUTDOWN:
                 _onGracefulEvent("系统关机(PRESHUTDOWN)");
                 ReportStatus(SERVICE_STOP_PENDING);
                 _cts?.Cancel();
+                _stopEvent?.Set();
                 return NO_ERROR;
 
             case SERVICE_CONTROL_SHUTDOWN:
                 _onGracefulEvent("系统关机(SHUTDOWN)");
                 ReportStatus(SERVICE_STOP_PENDING);
                 _cts?.Cancel();
+                _stopEvent?.Set();
                 return NO_ERROR;
 
             case SERVICE_CONTROL_SESSIONCHANGE:
