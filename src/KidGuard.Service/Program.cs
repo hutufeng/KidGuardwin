@@ -32,7 +32,8 @@ internal static class Program
             worker.Config.ServiceName,
             worker.RunAsync,
             worker.HandleGracefulSystemEvent,
-            worker.HandleSessionActiveEvent);
+            worker.HandleSessionActiveEvent,
+            worker.HandleSessionLockedEvent);
 
         if (!host.Run())
         {

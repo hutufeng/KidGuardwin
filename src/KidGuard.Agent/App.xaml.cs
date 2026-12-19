@@ -36,6 +36,7 @@ public partial class App : Application
     private DateTimeOffset _lastBannerShownAt = DateTimeOffset.MinValue;
     private bool _hasShownInitialPrompt;
     private int _consecutivePipeFailures;
+    private bool _isSessionLocked;
     private bool _isExiting;
     private bool _daclApplied;
 
@@ -78,6 +79,7 @@ public partial class App : Application
         }
 
         SessionEnding += OnSessionEnding;
+        Microsoft.Win32.SystemEvents.SessionSwitch += OnSessionSwitch;
 
         InitializeTrayIcon();
         _promptWindow = new MainWindow(_client, HandleShutdownRequested);
@@ -144,7 +146,7 @@ public partial class App : Application
 
     private async Task SyncWithServiceAsync()
     {
-        if (_isExiting) return;
+        if (_isExiting || _isSessionLocked) return;
 
         var delta = _tracker.FlushDelta();
         var resp = await _client.HeartbeatAsync(delta);
@@ -282,7 +284,7 @@ public partial class App : Application
 
     private void CheckServiceHealth()
     {
-        if (_isExiting) return;
+        if (_isExiting || _isSessionLocked) return;
         if (_latestSnapshot?.Phase == GuardPhase.Maintenance || _settingsWindow?.IsInLocalMaintenance == true) return;
 
         // 若服务尚未安装或正在运行，则无需报警
@@ -332,7 +334,7 @@ public partial class App : Application
 
     private async Task FlushLocalDelayedAlertsIfDueAsync(DateTimeOffset now)
     {
-        if (_isExiting) return;
+        if (_isExiting || _isSessionLocked) return;
         if (_latestSnapshot?.Phase == GuardPhase.Maintenance || _settingsWindow?.IsInLocalMaintenance == true) return;
 
         try
@@ -422,9 +424,30 @@ public partial class App : Application
         }
     }
 
+    private void OnSessionSwitch(object sender, Microsoft.Win32.SessionSwitchEventArgs e)
+    {
+        switch (e.Reason)
+        {
+            case Microsoft.Win32.SessionSwitchReason.SessionLock:
+            case Microsoft.Win32.SessionSwitchReason.SessionLogoff:
+                _isSessionLocked = true;
+                _bannerWindow?.Hide();
+                _paths.AppendLog("Agent", $"会话进入静音状态（{e.Reason}），暂停通知与提醒。");
+                break;
+
+            case Microsoft.Win32.SessionSwitchReason.SessionUnlock:
+            case Microsoft.Win32.SessionSwitchReason.SessionLogon:
+                _isSessionLocked = false;
+                _paths.AppendLog("Agent", $"会话恢复活跃（{e.Reason}），恢复通知与提醒。");
+                _ = SyncWithServiceAsync();
+                break;
+        }
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
         _isExiting = true;
+        Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch;
         _sampleTimer?.Stop();
         _syncTimer?.Stop();
         _serviceWatchdogTimer?.Stop();

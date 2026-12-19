@@ -232,6 +232,30 @@ public sealed class CoreTests : IDisposable
     }
 
     [Fact]
+    public async Task SessionEngine_SilencesAllNotifications_WhenLoggedOffOrLocked_AndResumesOnUnlock()
+    {
+        var paths = new KidGuardPaths(Path.Combine(_tempRoot, "silent"));
+        var notifier = new FakeNotifier { Online = true };
+        var engine = new SessionEngine(paths, new AppConfig { UnauthWarnIntervalSeconds = 120, DelayedAlertGraceSeconds = 120 }, notifier);
+        var t0 = new DateTimeOffset(2026, 12, 19, 15, 0, 0, TimeSpan.FromHours(8));
+
+        // 进入 Win+L 锁屏 / 注销静音状态
+        engine.SetSessionSilent(true, "Win+L 锁屏");
+        engine.ScheduleDelayedAlert("Watchdog", "锁屏期间告警", t0);
+
+        await engine.TickAsync(t0.AddMinutes(5));
+        Assert.Equal(0, await engine.FlushDueDelayedAlertsAsync(t0.AddMinutes(5)));
+        Assert.Equal(0, await engine.FlushPendingReportsAsync());
+        Assert.Empty(notifier.Sent);
+
+        // 解锁桌面后恢复通知
+        engine.SetSessionSilent(false, "解锁桌面");
+        await engine.TickAsync(t0.AddMinutes(6));
+        Assert.Equal(1, await engine.FlushDueDelayedAlertsAsync(t0.AddMinutes(6)));
+        Assert.True(notifier.Sent.Count >= 2);
+    }
+
+    [Fact]
     public void BrowserHistoryReader_AggregatesDomainsWithVisitDurationAndTitleFallback_AndDeletesTempCopy()
     {
         var dbPath = Path.Combine(_tempRoot, "History");

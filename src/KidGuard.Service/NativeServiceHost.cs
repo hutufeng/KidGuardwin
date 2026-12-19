@@ -12,6 +12,7 @@ public sealed class NativeServiceHost
     private readonly Func<CancellationToken, Task> _runAsync;
     private readonly Action<string> _onGracefulEvent;
     private readonly Action<string>? _onSessionActive;
+    private readonly Action<string>? _onSessionLocked;
 
     private IntPtr _statusHandle;
     private SERVICE_STATUS _status;
@@ -25,12 +26,14 @@ public sealed class NativeServiceHost
         string serviceName,
         Func<CancellationToken, Task> runAsync,
         Action<string> onGracefulEvent,
-        Action<string>? onSessionActive = null)
+        Action<string>? onSessionActive = null,
+        Action<string>? onSessionLocked = null)
     {
         _serviceName = serviceName;
         _runAsync = runAsync;
         _onGracefulEvent = onGracefulEvent;
         _onSessionActive = onSessionActive;
+        _onSessionLocked = onSessionLocked;
     }
 
     public bool Run()
@@ -115,6 +118,8 @@ public sealed class NativeServiceHost
             case SERVICE_CONTROL_SESSIONCHANGE:
                 if (eventType == WTS_SESSION_LOGOFF)
                     _onGracefulEvent("用户注销");
+                else if (eventType == WTS_SESSION_LOCK)
+                    _onSessionLocked?.Invoke("Win+L 锁屏");
                 else if (eventType == WTS_SESSION_LOGON)
                     _onSessionActive?.Invoke("用户登录");
                 else if (eventType == WTS_SESSION_UNLOCK)
@@ -158,6 +163,7 @@ public sealed class NativeServiceHost
 
     private const int WTS_SESSION_LOGON = 0x5;
     private const int WTS_SESSION_LOGOFF = 0x6;
+    private const int WTS_SESSION_LOCK = 0x7;
     private const int WTS_SESSION_UNLOCK = 0x8;
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]

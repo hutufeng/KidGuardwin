@@ -28,10 +28,29 @@ public sealed class SessionEngine
     private List<SessionReport> _pendingReports;
     private List<DelayedAlert> _delayedAlerts;
     private int _warnSequence;
+    private bool _isSessionSilent;
     private string _statusMessage = "请申请使用时间";
 
     public AppConfig Config => _config;
     public KidGuardPaths Paths => _paths;
+    public bool IsSessionSilent
+    {
+        get { lock (_lock) return _isSessionSilent; }
+    }
+
+    /// <summary>设置会话静音状态（注销或 Win+L 锁屏期间禁止发送一切通知）</summary>
+    public void SetSessionSilent(bool silent, string reason)
+    {
+        lock (_lock)
+        {
+            if (_isSessionSilent == silent) return;
+            _isSessionSilent = silent;
+        }
+
+        _paths.AppendLog("Engine", silent
+            ? $"进入静音状态（{reason}），暂停一切通知。"
+            : $"退出静音状态（{reason}），恢复正常通知。");
+    }
 
     public SessionEngine(KidGuardPaths paths, AppConfig config, INotificationDispatcher notifier)
     {
@@ -139,13 +158,13 @@ public sealed class SessionEngine
         }
     }
 
-    /// <summary>处理已到期且未因关机/注销取消的延时告警（维护模式下暂停一切通知）；每次同步磁盘以接收 Agent 写入的反向告警</summary>
+    /// <summary>处理已到期且未因关机/注销取消的延时告警（维护/注销/锁屏模式下暂停一切通知）；每次同步磁盘以接收 Agent 写入的反向告警</summary>
     public async Task<int> FlushDueDelayedAlertsAsync(DateTimeOffset now, CancellationToken ct = default)
     {
         List<DelayedAlert> due;
         lock (_lock)
         {
-            if (_state.Phase == GuardPhase.Maintenance)
+            if (_state.Phase == GuardPhase.Maintenance || _isSessionSilent)
                 return 0;
 
             MergeDelayedAlertsFromDiskLocked();
@@ -364,7 +383,7 @@ public sealed class SessionEngine
                     SaveStateLocked();
                 }
             }
-            else if (_state.Phase == GuardPhase.Unauthorized)
+            else if (_state.Phase == GuardPhase.Unauthorized && !_isSessionSilent)
             {
                 if (!_state.LastUnauthWarnAt.HasValue
                     || (now - _state.LastUnauthWarnAt.Value).TotalSeconds >= _config.UnauthWarnIntervalSeconds)
@@ -393,13 +412,13 @@ public sealed class SessionEngine
         }
     }
 
-    /// <summary>推送待发送报告队列（维护模式下暂停一切通知）；每条发送成功后立即删除并清理临时文件</summary>
+    /// <summary>推送待发送报告队列（维护/注销/锁屏模式下暂停一切通知）；每条发送成功后立即删除并清理临时文件</summary>
     public async Task<int> FlushPendingReportsAsync(CancellationToken ct = default)
     {
         List<SessionReport> snapshot;
         lock (_lock)
         {
-            if (_state.Phase == GuardPhase.Maintenance || _pendingReports.Count == 0)
+            if (_state.Phase == GuardPhase.Maintenance || _isSessionSilent || _pendingReports.Count == 0)
                 return 0;
             snapshot = _pendingReports.ToList();
         }

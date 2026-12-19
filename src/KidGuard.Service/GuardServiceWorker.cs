@@ -47,14 +47,24 @@ public sealed class GuardServiceWorker
             _engine.FinalizeSessionForShutdown(DateTimeOffset.Now);
         }
 
+        if (reason.Contains("注销", StringComparison.OrdinalIgnoreCase))
+            _engine.SetSessionSilent(true, reason);
+
         _engine.ClearServiceRunningFlag();
         _engine.MarkGracefulExit(reason);
         _paths.AppendLog("Service", $"记录合法系统事件：{reason}");
     }
 
+    public void HandleSessionLockedEvent(string reason)
+    {
+        _engine.SetSessionSilent(true, reason);
+        _paths.AppendLog("Service", $"检测到会话锁定：{reason}，已禁止一切通知。");
+    }
+
     public void HandleSessionActiveEvent(string reason)
     {
-        _paths.AppendLog("Service", $"检测到活跃桌面事件：{reason}，立即唤醒看门狗检查并拉起代理。");
+        _engine.SetSessionSilent(false, reason);
+        _paths.AppendLog("Service", $"检测到活跃桌面事件：{reason}，恢复通知并唤醒看门狗检查。");
         try
         {
             if (_watchdogWake.CurrentCount == 0)
@@ -256,7 +266,7 @@ public sealed class GuardServiceWorker
                 var now = DateTimeOffset.Now;
                 var snap = _engine.GetSnapshot(now);
 
-                if (!_isShuttingDown && snap.Phase != GuardPhase.Maintenance)
+                if (!_isShuttingDown && snap.Phase != GuardPhase.Maintenance && !_engine.IsSessionSilent)
                 {
                     var agentRunning = Win32Security.IsProcessRunning("KidGuard.Agent");
                     if (agentRunning)
