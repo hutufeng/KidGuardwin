@@ -17,6 +17,7 @@ public sealed class GuardServiceWorker
     private readonly INotificationDispatcher _notifier;
     private readonly SessionEngine _engine;
     private readonly bool _isConsoleMode;
+    private readonly SemaphoreSlim _watchdogWake = new(0, 1);
     private volatile bool _isShuttingDown;
     private volatile bool _agentEverObserved;
     private string _lastUserLocalAppData = string.Empty;
@@ -48,6 +49,20 @@ public sealed class GuardServiceWorker
 
         _engine.MarkGracefulExit(reason);
         _paths.AppendLog("Service", $"记录合法系统事件：{reason}");
+    }
+
+    public void HandleSessionActiveEvent(string reason)
+    {
+        _paths.AppendLog("Service", $"检测到活跃桌面事件：{reason}，立即唤醒看门狗检查并拉起代理。");
+        try
+        {
+            if (_watchdogWake.CurrentCount == 0)
+                _watchdogWake.Release();
+        }
+        catch
+        {
+            // 忽略
+        }
     }
 
     public async Task RunAsync(CancellationToken ct)
@@ -224,11 +239,12 @@ public sealed class GuardServiceWorker
 
     private async Task RunWatchdogLoopAsync(CancellationToken ct)
     {
-        // 启动后先等待一小会，让用户桌面就绪
-        await Task.Delay(TimeSpan.FromSeconds(10), ct);
+        // 启动后先等待一小会，让用户桌面就绪（也可被登录/解锁事件提前唤醒）
+        await WaitWatchdogAsync(TimeSpan.FromSeconds(5), ct);
 
         while (!ct.IsCancellationRequested)
         {
+            var nextDelaySeconds = _config.WatchdogIntervalSeconds;
             try
             {
                 var now = DateTimeOffset.Now;
@@ -265,11 +281,16 @@ public sealed class GuardServiceWorker
                             {
                                 var launched = Win32Security.TryLaunchInActiveSession(agentPath, string.Empty, out var msg);
                                 _paths.AppendLog("Watchdog", launched ? msg : $"拉起失败：{msg}");
+                                if (!launched && !_agentEverObserved)
+                                {
+                                    // 刚开机用户尚未登录或桌面未就绪时，每 15 秒快速重试（而不是干等 90 秒）
+                                    nextDelaySeconds = Math.Min(15, _config.WatchdogIntervalSeconds);
+                                }
                             }
                         }
                         else
                         {
-                            _paths.AppendLog("Watchdog", "未找到 KidGuard.Agent.exe，请在 config.json 中配置 agentExePath。");
+                            _paths.AppendLog("Watchdog", $"未找到 KidGuard.Agent.exe：{agentPath}");
                         }
                     }
                 }
@@ -283,7 +304,17 @@ public sealed class GuardServiceWorker
                 _paths.AppendLog("Watchdog", $"看门狗异常：{ex.Message}");
             }
 
-            await Task.Delay(TimeSpan.FromSeconds(_config.WatchdogIntervalSeconds), ct);
+            await WaitWatchdogAsync(TimeSpan.FromSeconds(nextDelaySeconds), ct);
+        }
+    }
+
+    private async Task WaitWatchdogAsync(TimeSpan timeout, CancellationToken ct)
+    {
+        var woken = await _watchdogWake.WaitAsync(timeout, ct);
+        if (woken)
+        {
+            // 登录/解锁事件到达时稍等 3 秒让 Explorer 外壳初始化完毕
+            await Task.Delay(TimeSpan.FromSeconds(3), ct);
         }
     }
 

@@ -31,7 +31,8 @@ internal static class Program
         var host = new NativeServiceHost(
             worker.Config.ServiceName,
             worker.RunAsync,
-            worker.HandleGracefulSystemEvent);
+            worker.HandleGracefulSystemEvent,
+            worker.HandleSessionActiveEvent);
 
         if (!host.Run())
         {

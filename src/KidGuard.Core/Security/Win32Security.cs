@@ -92,17 +92,67 @@ public static class Win32Security
             return false;
         }
 
-        var sessionId = WTSGetActiveConsoleSessionId();
-        if (sessionId == 0xFFFFFFFF)
+        // 优先使用活跃控制台会话，若无可用令牌则回退枚举所有 WTSActive 会话（兼容多会话/快启/远程桌面）
+        var sessionIds = GetCandidateActiveSessionIds();
+        if (sessionIds.Count == 0)
         {
-            message = "当前无活跃桌面会话。";
+            message = "当前无活跃桌面会话（等待用户登录）。";
             return false;
         }
 
+        var lastError = string.Empty;
+        foreach (var sessionId in sessionIds)
+        {
+            if (TryLaunchInSpecificSession(sessionId, exePath, arguments, out var attemptMsg))
+            {
+                message = attemptMsg;
+                return true;
+            }
+            lastError = attemptMsg;
+        }
+
+        message = lastError;
+        return false;
+    }
+
+    private static List<uint> GetCandidateActiveSessionIds()
+    {
+        var ids = new List<uint>();
+        var consoleId = WTSGetActiveConsoleSessionId();
+        if (consoleId != 0xFFFFFFFF)
+            ids.Add(consoleId);
+
+        if (WTSEnumerateSessions(IntPtr.Zero, 0, 1, out var pSessions, out var count))
+        {
+            try
+            {
+                var stride = Marshal.SizeOf<WTS_SESSION_INFO>();
+                for (int i = 0; i < count; i++)
+                {
+                    var info = Marshal.PtrToStructure<WTS_SESSION_INFO>(IntPtr.Add(pSessions, i * stride));
+                    if (info.State == WTS_CONNECTSTATE_CLASS.WTSActive
+                        && info.SessionId != 0
+                        && !ids.Contains(info.SessionId))
+                    {
+                        ids.Add(info.SessionId);
+                    }
+                }
+            }
+            finally
+            {
+                WTSFreeMemory(pSessions);
+            }
+        }
+
+        return ids;
+    }
+
+    private static bool TryLaunchInSpecificSession(uint sessionId, string exePath, string arguments, out string message)
+    {
         if (!WTSQueryUserToken(sessionId, out var userToken))
         {
             var err = Marshal.GetLastWin32Error();
-            message = $"WTSQueryUserToken 失败（可能尚无用户登录桌面），错误码：{err}";
+            message = $"会话 {sessionId} WTSQueryUserToken 失败（可能尚无用户登录），错误码：{err}";
             return false;
         }
 
@@ -110,39 +160,41 @@ public static class Win32Security
         var envBlock = IntPtr.Zero;
         try
         {
-            var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf<SECURITY_ATTRIBUTES>() };
-            if (!DuplicateTokenEx(userToken, MAXIMUM_ALLOWED, ref sa, SecurityImpersonation, TokenPrimary, out primaryToken))
+            if (!DuplicateTokenEx(userToken, MAXIMUM_ALLOWED, IntPtr.Zero, SecurityImpersonation, TokenPrimary, out primaryToken))
             {
-                message = $"DuplicateTokenEx 失败，错误码：{Marshal.GetLastWin32Error()}";
+                message = $"会话 {sessionId} DuplicateTokenEx 失败，错误码：{Marshal.GetLastWin32Error()}";
                 return false;
             }
 
-            CreateEnvironmentBlock(out envBlock, primaryToken, false);
+            var hasEnv = CreateEnvironmentBlock(out envBlock, primaryToken, false) && envBlock != IntPtr.Zero;
 
             var si = new STARTUPINFO
             {
                 cb = Marshal.SizeOf<STARTUPINFO>(),
-                lpDesktop = @"winsta0\default"
+                lpDesktop = @"winsta0\default",
+                dwFlags = STARTF_USESHOWWINDOW,
+                wShowWindow = SW_SHOW
             };
 
-            var cmdLine = string.IsNullOrWhiteSpace(arguments) ? $"\"{exePath}\"" : $"\"{exePath}\" {arguments}";
+            var cmdText = string.IsNullOrWhiteSpace(arguments) ? $"\"{exePath}\"" : $"\"{exePath}\" {arguments}";
+            var cmdLine = new System.Text.StringBuilder(cmdText);
             var workDir = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory;
-            var flags = CREATE_UNICODE_ENVIRONMENT | NORMAL_PRIORITY_CLASS;
+            var flags = NORMAL_PRIORITY_CLASS | (hasEnv ? CREATE_UNICODE_ENVIRONMENT : 0u);
 
             if (!CreateProcessAsUser(
                     primaryToken,
-                    null,
+                    exePath,
                     cmdLine,
-                    ref sa,
-                    ref sa,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
                     false,
                     flags,
-                    envBlock,
+                    hasEnv ? envBlock : IntPtr.Zero,
                     workDir,
                     ref si,
                     out var pi))
             {
-                message = $"CreateProcessAsUser 失败，错误码：{Marshal.GetLastWin32Error()}";
+                message = $"会话 {sessionId} CreateProcessAsUser 失败，错误码：{Marshal.GetLastWin32Error()}";
                 return false;
             }
 
@@ -252,6 +304,30 @@ public static class Win32Security
     private const int TokenPrimary = 1;
     private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
     private const uint NORMAL_PRIORITY_CLASS = 0x00000020;
+    private const int STARTF_USESHOWWINDOW = 0x00000001;
+    private const short SW_SHOW = 5;
+
+    private enum WTS_CONNECTSTATE_CLASS
+    {
+        WTSActive,
+        WTSConnected,
+        WTSConnectQuery,
+        WTSShadow,
+        WTSDisconnected,
+        WTSIdle,
+        WTSListen,
+        WTSReset,
+        WTSDown,
+        WTSInit
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WTS_SESSION_INFO
+    {
+        public uint SessionId;
+        public IntPtr pWinStationName;
+        public WTS_CONNECTSTATE_CLASS State;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct SECURITY_ATTRIBUTES
@@ -316,11 +392,22 @@ public static class Win32Security
     [DllImport("wtsapi32.dll", SetLastError = true)]
     private static extern bool WTSQueryUserToken(uint sessionId, out IntPtr phToken);
 
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    private static extern bool WTSEnumerateSessions(
+        IntPtr hServer,
+        int reserved,
+        int version,
+        out IntPtr ppSessionInfo,
+        out int pCount);
+
+    [DllImport("wtsapi32.dll")]
+    private static extern void WTSFreeMemory(IntPtr pMemory);
+
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool DuplicateTokenEx(
         IntPtr hExistingToken,
         uint dwDesiredAccess,
-        ref SECURITY_ATTRIBUTES lpTokenAttributes,
+        IntPtr lpTokenAttributes,
         int impersonationLevel,
         int tokenType,
         out IntPtr phNewToken);
@@ -335,9 +422,9 @@ public static class Win32Security
     private static extern bool CreateProcessAsUser(
         IntPtr hToken,
         string? lpApplicationName,
-        string lpCommandLine,
-        ref SECURITY_ATTRIBUTES lpProcessAttributes,
-        ref SECURITY_ATTRIBUTES lpThreadAttributes,
+        System.Text.StringBuilder lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
         bool bInheritHandles,
         uint dwCreationFlags,
         IntPtr lpEnvironment,

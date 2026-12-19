@@ -11,6 +11,7 @@ public sealed class NativeServiceHost
     private readonly string _serviceName;
     private readonly Func<CancellationToken, Task> _runAsync;
     private readonly Action<string> _onGracefulEvent;
+    private readonly Action<string>? _onSessionActive;
 
     private IntPtr _statusHandle;
     private SERVICE_STATUS _status;
@@ -22,11 +23,13 @@ public sealed class NativeServiceHost
     public NativeServiceHost(
         string serviceName,
         Func<CancellationToken, Task> runAsync,
-        Action<string> onGracefulEvent)
+        Action<string> onGracefulEvent,
+        Action<string>? onSessionActive = null)
     {
         _serviceName = serviceName;
         _runAsync = runAsync;
         _onGracefulEvent = onGracefulEvent;
+        _onSessionActive = onSessionActive;
     }
 
     public bool Run()
@@ -92,6 +95,10 @@ public sealed class NativeServiceHost
             case SERVICE_CONTROL_SESSIONCHANGE:
                 if (eventType == WTS_SESSION_LOGOFF)
                     _onGracefulEvent("用户注销");
+                else if (eventType == WTS_SESSION_LOGON)
+                    _onSessionActive?.Invoke("用户登录");
+                else if (eventType == WTS_SESSION_UNLOCK)
+                    _onSessionActive?.Invoke("解锁桌面");
                 return NO_ERROR;
 
             case SERVICE_CONTROL_INTERROGATE:
@@ -129,7 +136,9 @@ public sealed class NativeServiceHost
     private const int SERVICE_CONTROL_SESSIONCHANGE = 0x0000000E;
     private const int SERVICE_CONTROL_PRESHUTDOWN = 0x0000000F;
 
+    private const int WTS_SESSION_LOGON = 0x5;
     private const int WTS_SESSION_LOGOFF = 0x6;
+    private const int WTS_SESSION_UNLOCK = 0x8;
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate void ServiceMainDelegate(int argc, IntPtr argv);

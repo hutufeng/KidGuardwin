@@ -87,6 +87,11 @@ public static class ServiceManagerHelper
             ? $"sc.exe sdset \"{serviceName}\" \"D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCLCSWRPLORC;;;BA)(A;;CCLCSWLOCRRC;;;AU)S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)\";"
             : string.Empty;
 
+        var agentExe = Path.Combine(appRootDir, "KidGuard.Agent.exe");
+        var taskCmd = File.Exists(agentExe)
+            ? $"try {{ $a = New-ScheduledTaskAction -Execute '{agentExe}' -WorkingDirectory '{appRootDir}'; $t = New-ScheduledTaskTrigger -AtLogOn; $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds 0); Register-ScheduledTask -TaskName 'KidGuardAgentLogon' -Action $a -Trigger $t -Settings $s -Force | Out-Null }} catch {{}};"
+            : string.Empty;
+
         var inlineCmd =
             $"$ErrorActionPreference='Stop';" +
             $"New-Item -ItemType Directory -Path '{Path.Combine(appRootDir, "data")}' -Force | Out-Null;" +
@@ -101,6 +106,7 @@ public static class ServiceManagerHelper
             $"sc.exe failure \"{serviceName}\" reset= 86400 actions= restart/30000/restart/60000/restart/60000;" +
             $"sc.exe failureflag \"{serviceName}\" 1;" +
             daclCmd +
+            taskCmd +
             $"sc.exe start \"{serviceName}\"";
 
         return RunElevatedCommandAsync(inlineCmd, "安装并启动服务");
@@ -128,7 +134,7 @@ public static class ServiceManagerHelper
         }
 
         var defaultSddl = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
-        var cmd = $"sc.exe sdset \"{serviceName}\" \"{defaultSddl}\" | Out-Null; sc.exe stop \"{serviceName}\" | Out-Null; Start-Sleep -Seconds 3; sc.exe delete \"{serviceName}\"";
+        var cmd = $"sc.exe sdset \"{serviceName}\" \"{defaultSddl}\" | Out-Null; sc.exe stop \"{serviceName}\" | Out-Null; Start-Sleep -Seconds 3; sc.exe delete \"{serviceName}\"; Unregister-ScheduledTask -TaskName 'KidGuardAgentLogon' -Confirm:$false -ErrorAction SilentlyContinue | Out-Null";
         return RunElevatedCommandAsync(cmd, "卸载服务");
     }
 

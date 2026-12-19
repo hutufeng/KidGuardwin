@@ -42,14 +42,25 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        _paths.EnsureDirectories();
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+            _paths.AppendLog("AgentFatal", $"未捕获异常：{args.ExceptionObject}");
+        DispatcherUnhandledException += (_, args) =>
+        {
+            _paths.AppendLog("AgentUIError", $"界面异常：{args.Exception}");
+            args.Handled = true;
+        };
+
+        _paths.AppendLog("Agent", $"桌面代理启动（Session: {System.Diagnostics.Process.GetCurrentProcess().SessionId}，PID: {Environment.ProcessId}）。");
+
         _singleInstanceMutex = new Mutex(true, "Local\\KidGuard.Agent.SingleInstance", out var isNew);
         if (!isNew)
         {
+            _paths.AppendLog("Agent", "检测到已有实例运行，退出重复进程。");
             Shutdown();
             return;
         }
 
-        _paths.EnsureDirectories();
         _config = AppConfig.LoadOrDefault(_paths.ResolveConfigPathForLoad());
 
         if (_config.EnableDaclProtection)
@@ -98,19 +109,26 @@ public partial class App : Application
 
     private void InitializeTrayIcon()
     {
-        var menu = new Forms.ContextMenuStrip();
-        menu.Items.Add("打开申请窗口", null, (_, _) => Dispatcher.Invoke(ShowPromptWindow));
-        menu.Items.Add("设置与维护", null, (_, _) => Dispatcher.Invoke(ShowSettingsWindow));
-
-        _trayIcon = new Forms.NotifyIcon
+        try
         {
-            Icon = SystemIcons.Shield,
-            Visible = true,
-            Text = "KidGuard 电脑管理",
-            ContextMenuStrip = menu
-        };
+            var menu = new Forms.ContextMenuStrip();
+            menu.Items.Add("打开申请窗口", null, (_, _) => Dispatcher.Invoke(ShowPromptWindow));
+            menu.Items.Add("设置与维护", null, (_, _) => Dispatcher.Invoke(ShowSettingsWindow));
 
-        _trayIcon.DoubleClick += (_, _) => Dispatcher.Invoke(ShowPromptWindow);
+            _trayIcon = new Forms.NotifyIcon
+            {
+                Icon = SystemIcons.Shield,
+                Visible = true,
+                Text = "KidGuard 电脑管理",
+                ContextMenuStrip = menu
+            };
+
+            _trayIcon.DoubleClick += (_, _) => Dispatcher.Invoke(ShowPromptWindow);
+        }
+        catch (Exception ex)
+        {
+            _paths.AppendLog("Agent", $"初始化系统托盘失败（不影响弹窗运行）：{ex.Message}");
+        }
     }
 
     private async Task SyncWithServiceAsync()

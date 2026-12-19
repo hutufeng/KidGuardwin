@@ -89,4 +89,19 @@ if ($StartNow) {
     Start-Sleep -Seconds 1
 }
 
+# Register logon scheduled task as reliable backup for interactive desktop launch
+$AgentExePath = Join-Path $AppDir "KidGuard.Agent.exe"
+$TaskName = "KidGuardAgentLogon"
+if (Test-Path $AgentExePath) {
+    try {
+        $action = New-ScheduledTaskAction -Execute $AgentExePath -WorkingDirectory $AppDir
+        $trigger = New-ScheduledTaskTrigger -AtLogOn
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
+        Write-Host "Registered logon task: $TaskName -> $AgentExePath" -ForegroundColor Green
+    } catch {
+        Write-Warning "Failed to register logon task $TaskName : $($_.Exception.Message)"
+    }
+}
+
 Write-Host "KidGuard portable service ready: $ServiceName -> $ServiceExePath" -ForegroundColor Green

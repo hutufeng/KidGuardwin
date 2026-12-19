@@ -31,4 +31,15 @@ if ($LASTEXITCODE -ne 0) {
     throw "Failed to delete service $ServiceName (code $LASTEXITCODE)."
 }
 
+# Remove logon scheduled task if present
+$TaskName = "KidGuardAgentLogon"
+try {
+    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false | Out-Null
+        Write-Host "Removed logon task: $TaskName" -ForegroundColor Green
+    }
+} catch {
+    Write-Warning "Failed to remove logon task $TaskName : $($_.Exception.Message)"
+}
+
 Write-Host "Uninstall complete. Portable config.json and data\ folder were kept." -ForegroundColor Green
