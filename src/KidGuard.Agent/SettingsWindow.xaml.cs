@@ -57,7 +57,6 @@ public partial class SettingsWindow : Window
         var phaseLabel = snapshot.Phase switch
         {
             GuardPhase.Unauthorized => "未授权（每 2 分钟提醒）",
-            GuardPhase.PendingApproval => "等待家长审批",
             GuardPhase.Active => snapshot.IsOfflineGrant ? "正常使用中（离线放行）" : "正常使用中",
             GuardPhase.Maintenance => "维护模式（已暂停监控与告警）",
             _ => snapshot.Phase.ToString()

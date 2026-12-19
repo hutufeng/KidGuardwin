@@ -5,9 +5,6 @@ public enum GuardPhase
     /// <summary>未授权（开机未申请或时间已到），每 2 分钟警告并通知</summary>
     Unauthorized,
 
-    /// <summary>已提交申请，正在等待 Telegram 审批按钮</summary>
-    PendingApproval,
-
     /// <summary>正常使用中（计时运行）</summary>
     Active,
 
@@ -19,19 +16,9 @@ public sealed class GuardState
 {
     public GuardPhase Phase { get; set; } = GuardPhase.Unauthorized;
     public ActiveSession? CurrentSession { get; set; }
-    public PendingRequest? PendingRequest { get; set; }
     public DateTimeOffset? LastUnauthWarnAt { get; set; }
     public DateTimeOffset? LastExpireWarnAt { get; set; }
     public DateTimeOffset? MaintenanceStartedAt { get; set; }
-}
-
-public sealed class PendingRequest
-{
-    public string RequestId { get; set; } = string.Empty;
-    public int RequestedMinutes { get; set; }
-    public string Reason { get; set; } = string.Empty;
-    public DateTimeOffset RequestedAt { get; set; }
-    public string? TelegramMessageId { get; set; }
 }
 
 public sealed class ActiveSession
@@ -92,7 +79,6 @@ public sealed class ServiceSnapshot
     public int RemainingSeconds { get; set; }
     public int GrantedMinutes { get; set; }
     public bool IsOfflineGrant { get; set; }
-    public bool SupportsRemoteApproval { get; set; }
     public int[] PresetDurationsMinutes { get; set; } = [15, 30, 60];
     public int MaxCustomMinutes { get; set; } = 480;
     public int PendingReportCount { get; set; }

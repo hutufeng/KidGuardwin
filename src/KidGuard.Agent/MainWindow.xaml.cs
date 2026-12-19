@@ -48,56 +48,23 @@ public partial class MainWindow : Window
                 ReasonSection.Visibility = Visibility.Collapsed;
                 SubmitBtn.IsEnabled = true;
                 SubmitBtn.Content = "隐藏窗口";
-                CancelWaitBtn.Visibility = Visibility.Collapsed;
                 FeedbackText.Foreground = new SolidColorBrush(Color.FromRgb(22, 163, 74));
                 FeedbackText.Text = snapshot.ShouldShowWarningBanner
                     ? "提醒：使用时间即将结束，请提前保存工作。"
                     : "计时正常进行中，可放心隐藏此窗口。";
                 break;
 
-            case GuardPhase.PendingApproval:
-                TitleText.Text = "正在等待家长审批";
-                StatusText.Text = "已推送审批按钮到家长 Telegram，请耐心等待。关闭窗口后每 2 分钟会再次提醒。";
-                DurationSection.Visibility = Visibility.Visible;
-                DurationSection.IsEnabled = false;
-                ReasonSection.Visibility = Visibility.Visible;
-                ReasonSection.IsEnabled = false;
-                SubmitBtn.IsEnabled = false;
-                SubmitBtn.Content = "等待审批中…";
-                CancelWaitBtn.Visibility = Visibility.Visible;
-                if (!string.IsNullOrWhiteSpace(snapshot.StatusMessage))
-                {
-                    FeedbackText.Foreground = new SolidColorBrush(Color.FromRgb(37, 99, 235));
-                    FeedbackText.Text = snapshot.StatusMessage;
-                }
-                break;
-
-            case GuardPhase.Maintenance:
-                TitleText.Text = "当前处于维护模式";
-                StatusText.Text = "提醒与看门狗保护已暂停，请在「设置与维护」中打开管理窗口操作。";
-                DurationSection.Visibility = Visibility.Collapsed;
-                ReasonSection.Visibility = Visibility.Collapsed;
-                SubmitBtn.IsEnabled = true;
-                SubmitBtn.Content = "隐藏窗口";
-                CancelWaitBtn.Visibility = Visibility.Collapsed;
-                FeedbackText.Foreground = new SolidColorBrush(Color.FromRgb(5, 150, 105));
-                FeedbackText.Text = snapshot.StatusMessage;
-                break;
-
             default:
                 TitleText.Text = snapshot.WarnSequence > 1
                     ? $"使用提醒（第 {snapshot.WarnSequence} 次）"
                     : "尚未获得电脑使用授权";
-                StatusText.Text = snapshot.SupportsRemoteApproval
-                    ? "请选择或输入时长提交审批；若网络不可用将自动放行并在联网后补报。"
-                    : "请选择或输入时长并点击开始使用（将自动通知家长）；关闭或最小化后每 2 分钟再次提醒。";
+                StatusText.Text = "请选择或输入时长并点击开始使用（将自动通知家长）；关闭或最小化后每 2 分钟再次提醒。";
                 DurationSection.Visibility = Visibility.Visible;
                 DurationSection.IsEnabled = true;
                 ReasonSection.Visibility = Visibility.Visible;
                 ReasonSection.IsEnabled = true;
                 SubmitBtn.IsEnabled = true;
-                SubmitBtn.Content = snapshot.SupportsRemoteApproval ? "申请使用时间" : "开始使用";
-                CancelWaitBtn.Visibility = Visibility.Collapsed;
+                SubmitBtn.Content = "开始使用";
                 if (!string.IsNullOrWhiteSpace(snapshot.StatusMessage))
                 {
                     FeedbackText.Foreground = new SolidColorBrush(Color.FromRgb(37, 99, 235));
@@ -136,7 +103,7 @@ public partial class MainWindow : Window
 
     private async void SubmitBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (_currentPhase is GuardPhase.Active or GuardPhase.Maintenance)
+        if (_currentPhase == GuardPhase.Active)
         {
             Hide();
             return;
@@ -180,15 +147,7 @@ public partial class MainWindow : Window
             }
         }
 
-        if (resp.Snapshot?.Phase != GuardPhase.PendingApproval)
-            SubmitBtn.IsEnabled = true;
-    }
-
-    private async void CancelWaitBtn_Click(object sender, RoutedEventArgs e)
-    {
-        var resp = await _client.CancelPendingAsync();
-        if (resp?.Snapshot is not null)
-            UpdateSnapshot(resp.Snapshot);
+        SubmitBtn.IsEnabled = true;
     }
 
     private void ShutdownBtn_Click(object sender, RoutedEventArgs e)

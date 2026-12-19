@@ -181,20 +181,18 @@ public partial class App : Application
                     _bannerWindow?.Hide();
                 }
 
-                if (prevPhase is GuardPhase.Unauthorized or GuardPhase.PendingApproval)
+                if (prevPhase == GuardPhase.Unauthorized)
                     _promptWindow?.Hide();
                 break;
 
             case GuardPhase.Unauthorized:
-            case GuardPhase.PendingApproval:
-                UpdateTrayText(_latestSnapshot.Phase == GuardPhase.PendingApproval ? "等待审批中…" : "未授权（每2分钟提醒）");
+                UpdateTrayText("未授权（每2分钟提醒）");
                 _bannerWindow?.Hide();
 
                 var nowTime = DateTimeOffset.Now;
                 var needPopup = !_hasShownInitialPrompt
                     || (prevPhase == GuardPhase.Active)
-                    || (_latestSnapshot.Phase == GuardPhase.Unauthorized
-                        && (nowTime - _lastPromptPopupAt).TotalSeconds >= _config.UnauthWarnIntervalSeconds);
+                    || ((nowTime - _lastPromptPopupAt).TotalSeconds >= _config.UnauthWarnIntervalSeconds);
 
                 if (needPopup)
                 {
@@ -205,7 +203,7 @@ public partial class App : Application
                 break;
 
             case GuardPhase.Maintenance:
-                UpdateTrayText("维护模式（已暂停监控）");
+                UpdateTrayText("维护模式（已暂停通知与监控）");
                 _bannerWindow?.Hide();
                 _promptWindow?.Hide();
                 break;
@@ -227,6 +225,13 @@ public partial class App : Application
         else if (_latestSnapshot is not null)
         {
             _promptWindow.UpdateSnapshot(_latestSnapshot);
+        }
+
+        // 维护模式不显示申请窗口，直接打开「设置与维护」
+        if (_latestSnapshot?.Phase == GuardPhase.Maintenance || _settingsWindow?.IsInLocalMaintenance == true)
+        {
+            ShowSettingsWindow();
+            return;
         }
 
         if (!_promptWindow.IsVisible)

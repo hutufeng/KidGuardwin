@@ -79,9 +79,6 @@ public sealed class GuardServiceWorker
             RunWatchdogLoopAsync(ct)
         };
 
-        if (_notifier.SupportsRemoteApproval)
-            tasks.Add(RunTelegramPollLoopAsync(ct));
-
         try
         {
             await Task.WhenAll(tasks);
@@ -164,10 +161,6 @@ public sealed class GuardServiceWorker
                 var (ok, msg) = await _engine.SubmitTimeRequestAsync(req.Minutes, req.Reason, req.UserLocalAppData, now, ct);
                 return new IpcResponse { Success = ok, Message = msg, Snapshot = _engine.GetSnapshot(now) };
             }
-
-            case IpcCommands.CancelPendingRequest:
-                _engine.CancelPendingRequest();
-                return new IpcResponse { Success = true, Message = "已取消申请", Snapshot = _engine.GetSnapshot(now) };
 
             case IpcCommands.CancelActiveSession:
             {
@@ -321,30 +314,6 @@ public sealed class GuardServiceWorker
         {
             // 登录/解锁事件到达时稍等 3 秒让 Explorer 外壳初始化完毕
             await Task.Delay(TimeSpan.FromSeconds(3), ct);
-        }
-    }
-
-    private async Task RunTelegramPollLoopAsync(CancellationToken ct)
-    {
-        while (!ct.IsCancellationRequested)
-        {
-            try
-            {
-                var decisions = await _notifier.PollApprovalsAsync(ct);
-                foreach (var decision in decisions)
-                    await _engine.ApplyApprovalDecisionAsync(decision, _lastUserLocalAppData, DateTimeOffset.Now, ct);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                _paths.AppendLog("Telegram", $"轮询异常：{ex.Message}");
-                await Task.Delay(3000, ct);
-            }
-
-            await Task.Delay(1000, ct);
         }
     }
 

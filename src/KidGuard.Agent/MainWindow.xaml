@@ -85,14 +85,6 @@
                 <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
 
-            <Button x:Name="CancelWaitBtn"
-                    Grid.Column="0"
-                    Content="取消等待"
-                    HorizontalAlignment="Left"
-                    Padding="12,8"
-                    Visibility="Collapsed"
-                    Click="CancelWaitBtn_Click"/>
-
             <Button x:Name="ShutdownBtn"
                     Grid.Column="1"
                     Content="关机"

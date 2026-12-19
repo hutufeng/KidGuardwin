@@ -100,7 +100,6 @@ public sealed class SessionEngine
             {
                 report = BuildAndClearSessionLocked(_state.CurrentSession, now, "关机/注销结束");
                 _state.Phase = GuardPhase.Unauthorized;
-                _state.PendingRequest = null;
                 SaveStateLocked();
             }
         }
@@ -140,12 +139,14 @@ public sealed class SessionEngine
         }
     }
 
-    /// <summary>处理已到期且未因关机/注销取消的延时告警</summary>
+    /// <summary>处理已到期且未因关机/注销取消的延时告警（维护模式下暂停一切通知）</summary>
     public async Task<int> FlushDueDelayedAlertsAsync(DateTimeOffset now, CancellationToken ct = default)
     {
         List<DelayedAlert> due;
         lock (_lock)
         {
+            if (_state.Phase == GuardPhase.Maintenance)
+                return 0;
             due = _delayedAlerts.Where(a => now >= a.SendAfter).ToList();
         }
 
@@ -207,38 +208,7 @@ public sealed class SessionEngine
                 return (false, "当前已在计时使用中。");
         }
 
-        // 1) 若启用了 Telegram 内联按钮审批，尝试走审批流程
-        if (_notifier.SupportsRemoteApproval)
-        {
-            var reqId = Guid.NewGuid().ToString("N")[..8];
-            var sendResult = await _notifier.SendApprovalRequestAsync(
-                reqId, _config.DeviceName, minutes, _config.PresetDurationsMinutes, cleanReason, ct);
-
-            if (sendResult.Success)
-            {
-                lock (_lock)
-                {
-                    _state.Phase = GuardPhase.PendingApproval;
-                    _state.PendingRequest = new PendingRequest
-                    {
-                        RequestId = reqId,
-                        RequestedMinutes = minutes,
-                        Reason = cleanReason,
-                        RequestedAt = now,
-                        TelegramMessageId = sendResult.MessageId
-                    };
-                    _statusMessage = $"已发送 {minutes} 分钟申请，等待家长审批…";
-                    SaveStateLocked();
-                }
-
-                return (true, _statusMessage);
-            }
-
-            // Telegram 不可达（离线/网络失败）：不限制次数与时长，直接离线解锁并记录待补报
-            return StartSessionDirect(minutes, cleanReason, "离线自动放行", isOffline: true, userLocalAppData, now);
-        }
-
-        // 2) 单向通知通道（企业微信 Webhook / PushPlus / Server酱）或未配置：无需审批，直接开始计时并通知
+        // 提交即开始计时并通知家长；若离线/发送失败则不限制次数和时长，入队待补报
         var startTitle = $"[{_config.DeviceName}] 开始使用电脑";
         var endsAt = now.AddMinutes(minutes);
         var startBody = $"使用时长：{minutes} 分钟\n" +
@@ -260,7 +230,7 @@ public sealed class SessionEngine
         return StartSessionDirect(
             minutes,
             cleanReason,
-            notified ? "免审批直接开始" : "离线自动放行",
+            notified ? "开始使用通知" : "离线自动放行",
             isOffline: !notified,
             userLocalAppData,
             now);
@@ -277,7 +247,6 @@ public sealed class SessionEngine
         lock (_lock)
         {
             _state.Phase = GuardPhase.Active;
-            _state.PendingRequest = null;
             _state.LastUnauthWarnAt = null;
             _state.LastExpireWarnAt = null;
             _state.CurrentSession = new ActiveSession
@@ -300,56 +269,6 @@ public sealed class SessionEngine
         return (true, _statusMessage);
     }
 
-    /// <summary>应用 Telegram 内联按钮审批结果</summary>
-    public async Task ApplyApprovalDecisionAsync(
-        ApprovalDecision decision,
-        string? userLocalAppData,
-        DateTimeOffset now,
-        CancellationToken ct = default)
-    {
-        PendingRequest? pending;
-        lock (_lock)
-        {
-            pending = _state.PendingRequest;
-            if (_state.Phase != GuardPhase.PendingApproval || pending is null || pending.RequestId != decision.RequestId)
-                return;
-        }
-
-        if (decision.Approved)
-        {
-            StartSessionDirect(decision.GrantedMinutes, pending.Reason, decision.DecidedBy, isOffline: false, userLocalAppData, now);
-            await _notifier.SendToAllAsync(
-                $"[{_config.DeviceName}] 已批准开始使用",
-                $"批准时长：{decision.GrantedMinutes} 分钟\n审批人：{decision.DecidedBy}\n预计结束：{now.AddMinutes(decision.GrantedMinutes):HH:mm:ss}",
-                ct);
-        }
-        else
-        {
-            lock (_lock)
-            {
-                _state.Phase = GuardPhase.Unauthorized;
-                _state.PendingRequest = null;
-                _state.LastUnauthWarnAt = now;
-                _statusMessage = "家长已拒绝本次申请，请稍后重试或联系家长。";
-                SaveStateLocked();
-            }
-        }
-    }
-
-    public void CancelPendingRequest()
-    {
-        lock (_lock)
-        {
-            if (_state.Phase == GuardPhase.PendingApproval)
-            {
-                _state.Phase = GuardPhase.Unauthorized;
-                _state.PendingRequest = null;
-                _statusMessage = "已取消等待审批。";
-                SaveStateLocked();
-            }
-        }
-    }
-
     /// <summary>
     /// 通过维护验证码后取消当前申请/正在计时的会话，直接回到未授权状态以便重新申请。
     /// </summary>
@@ -357,7 +276,6 @@ public sealed class SessionEngine
     {
         int? prevMinutes = null;
         string prevReason = string.Empty;
-        bool hadPending;
 
         lock (_lock)
         {
@@ -368,14 +286,6 @@ public sealed class SessionEngine
                 _state.CurrentSession = null;
             }
 
-            hadPending = _state.PendingRequest is not null;
-            if (hadPending && !prevMinutes.HasValue)
-            {
-                prevMinutes = _state.PendingRequest!.RequestedMinutes;
-                prevReason = _state.PendingRequest.Reason;
-            }
-
-            _state.PendingRequest = null;
             _state.Phase = GuardPhase.Unauthorized;
             _state.MaintenanceStartedAt = null;
             _state.LastUnauthWarnAt = now;
@@ -386,11 +296,11 @@ public sealed class SessionEngine
 
         AtomicJsonStore.TryDelete(_paths.ExitMarkerPath);
 
-        if (prevMinutes.HasValue || hadPending)
+        if (prevMinutes.HasValue)
         {
             await _notifier.SendToAllAsync(
                 $"[{_config.DeviceName}] 已取消本次使用申请",
-                $"原申请时长：{prevMinutes?.ToString() ?? "未知"} 分钟\n原说明：{(string.IsNullOrWhiteSpace(prevReason) ? "未填写" : prevReason)}\n操作方式：维护验证码取消（可重新申请）\n时间：{now:yyyy-MM-dd HH:mm:ss}",
+                $"原申请时长：{prevMinutes} 分钟\n原说明：{(string.IsNullOrWhiteSpace(prevReason) ? "未填写" : prevReason)}\n操作方式：维护验证码取消（可重新申请）\n时间：{now:yyyy-MM-dd HH:mm:ss}",
                 ct);
             _paths.AppendLog("Engine", $"已通过维护验证码取消原申请（{prevMinutes} 分钟），切回未授权状态。");
             return (true, "已取消原申请并恢复监控，现在可以重新申请。");
@@ -479,13 +389,14 @@ public sealed class SessionEngine
         }
     }
 
-    /// <summary>推送待发送报告队列；每条发送成功后立即从队列删除并清理临时文件</summary>
+    /// <summary>推送待发送报告队列（维护模式下暂停一切通知）；每条发送成功后立即删除并清理临时文件</summary>
     public async Task<int> FlushPendingReportsAsync(CancellationToken ct = default)
     {
         List<SessionReport> snapshot;
         lock (_lock)
         {
-            if (_pendingReports.Count == 0) return 0;
+            if (_state.Phase == GuardPhase.Maintenance || _pendingReports.Count == 0)
+                return 0;
             snapshot = _pendingReports.ToList();
         }
 
@@ -556,8 +467,7 @@ public sealed class SessionEngine
         {
             _state.Phase = GuardPhase.Maintenance;
             _state.MaintenanceStartedAt = now;
-            _state.PendingRequest = null;
-            _statusMessage = "已进入维护模式（已暂停提醒与看门狗告警）。";
+            _statusMessage = "已进入维护模式（已暂停一切通知与看门狗监控）。";
             SaveStateLocked();
         }
 
@@ -607,14 +517,13 @@ public sealed class SessionEngine
                 RemainingSeconds = remaining,
                 GrantedMinutes = granted,
                 IsOfflineGrant = isOffline,
-                SupportsRemoteApproval = _notifier.SupportsRemoteApproval,
                 PresetDurationsMinutes = _config.PresetDurationsMinutes,
                 MaxCustomMinutes = _config.MaxCustomMinutes,
                 PendingReportCount = _pendingReports.Count,
                 PendingDelayedAlertCount = _delayedAlerts.Count,
                 WarnSequence = _warnSequence,
                 StatusMessage = _statusMessage,
-                ShouldShowPrompt = _state.Phase is GuardPhase.Unauthorized or GuardPhase.PendingApproval,
+                ShouldShowPrompt = _state.Phase == GuardPhase.Unauthorized,
                 ShouldShowWarningBanner = showWarningBanner,
                 EnableDaclProtection = _config.EnableDaclProtection
             };

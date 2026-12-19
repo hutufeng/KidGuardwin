@@ -123,32 +123,10 @@ public sealed class CoreTests : IDisposable
     }
 
     [Fact]
-    public async Task SessionEngine_TelegramApproval_WaitsForButtonAndAcceptsDecision()
-    {
-        var paths = new KidGuardPaths(Path.Combine(_tempRoot, "tg"));
-        var notifier = new FakeNotifier { SupportsRemoteApproval = true, Online = true };
-        var engine = new SessionEngine(paths, new AppConfig(), notifier);
-        var t0 = DateTimeOffset.Now;
-
-        var (accepted, _) = await engine.SubmitTimeRequestAsync(40, "写作业", null, t0);
-        Assert.True(accepted);
-        Assert.Equal(GuardPhase.PendingApproval, engine.GetSnapshot(t0).Phase);
-
-        await engine.ApplyApprovalDecisionAsync(
-            new ApprovalDecision(notifier.LastRequestId!, true, 45, "爸爸"),
-            null,
-            t0.AddSeconds(10));
-
-        var snap = engine.GetSnapshot(t0.AddSeconds(11));
-        Assert.Equal(GuardPhase.Active, snap.Phase);
-        Assert.Equal(45, snap.GrantedMinutes);
-    }
-
-    [Fact]
     public async Task SessionEngine_Offline_AllowsUnlimitedDuration_QueuesAndAutoCleansOnReconnect()
     {
         var paths = new KidGuardPaths(Path.Combine(_tempRoot, "offline"));
-        var notifier = new FakeNotifier { SupportsRemoteApproval = true, Online = false };
+        var notifier = new FakeNotifier { Online = false };
         var engine = new SessionEngine(paths, new AppConfig { MaxCustomMinutes = 480 }, notifier);
         var t0 = DateTimeOffset.Now;
 
@@ -201,6 +179,18 @@ public sealed class CoreTests : IDisposable
         Assert.Equal(1, await engine.FlushDueDelayedAlertsAsync(t0.AddSeconds(121)));
         Assert.Single(notifier.Sent);
         Assert.Contains("异常终止", notifier.Sent[0].Title);
+
+        // 场景 D：维护模式下暂停一切通知（延时告警与待发报告都不发送）
+        notifier.Sent.Clear();
+        engine.ScheduleDelayedAlert("Watchdog", "维护测试告警", t0);
+        var (otpOk, _) = await engine.RequestMaintenanceOtpAsync(t0.AddSeconds(130));
+        Assert.True(otpOk);
+        var otpCode = System.Text.RegularExpressions.Regex.Match(notifier.Sent.Last().Body, @"\d{4}").Value;
+        notifier.Sent.Clear();
+        Assert.True(engine.VerifyOtpAndEnterMaintenance(otpCode, t0.AddSeconds(135)).Success);
+        Assert.Equal(0, await engine.FlushDueDelayedAlertsAsync(t0.AddMinutes(10)));
+        Assert.Equal(0, await engine.FlushPendingReportsAsync());
+        Assert.Empty(notifier.Sent);
     }
 
     [Fact]
