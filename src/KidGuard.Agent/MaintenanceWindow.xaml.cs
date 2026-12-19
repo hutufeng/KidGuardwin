@@ -53,7 +53,9 @@ public partial class MaintenanceWindow : Window
         var daclLabel = _config.EnableDaclProtection ? "DACL 加固：开启" : "DACL 加固：关闭";
         ServiceStatusText.Text = $"服务名：{_config.ServiceName} | 状态：{ServiceManagerHelper.DescribeState(_serviceState)} | {daclLabel}";
 
-        var installed = _serviceState != WindowsServiceState.NotInstalled;
+        var installed = _serviceState is WindowsServiceState.Running
+            or WindowsServiceState.Stopped
+            or WindowsServiceState.Pending;
         var running = _serviceState == WindowsServiceState.Running;
 
         InstallServiceBtn.Content = installed ? "重新安装/更新服务" : "安装并启动服务";
@@ -92,7 +94,7 @@ public partial class MaintenanceWindow : Window
     private async void StartServiceBtn_Click(object sender, RoutedEventArgs e)
     {
         await ExecuteServiceActionAsync(
-            () => ServiceManagerHelper.StartServiceAsync(_config.ServiceName),
+            () => ServiceManagerHelper.StartServiceAsync(_config.ServiceName, _config.EnableDaclProtection),
             "正在启动服务…");
     }
 

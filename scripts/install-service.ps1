@@ -57,17 +57,32 @@ if (-not (Test-Path $ConfigPath)) {
     }
 }
 
+# Default Administrators full control SDDL (no SACL required)
+$defaultSddl = "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;AU)"
+# Hardened SDDL: keeps WRITE_DAC (WD) on Administrators so maintenance/uninstall never permanently locks out,
+# while removing STOP (WP), DELETE (SD), and CHANGE_CONFIG (DC) from routine Task Manager actions.
+$hardenedSddl = "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWRPLORCWD;;;BA)(A;;CCLCSWLOCRRC;;;AU)"
+
 sc.exe query $ServiceName 2>$null | Out-Null
 $serviceExists = ($LASTEXITCODE -eq 0)
 if ($serviceExists) {
-    $defaultSddl = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)"
+    # Disable auto-restart first so stopping does not trigger SCM restart loop
+    sc.exe failure $ServiceName reset= 0 actions= "" 2>$null | Out-Null
     sc.exe sdset $ServiceName $defaultSddl 2>$null | Out-Null
     sc.exe stop $ServiceName 2>$null | Out-Null
-    Start-Sleep -Seconds 2
+    for ($i = 0; $i -lt 8; $i++) {
+        $q = sc.exe query $ServiceName 2>$null
+        if ($LASTEXITCODE -ne 0 -or ($q -match "STOPPED")) { break }
+        Start-Sleep -Seconds 1
+    }
+    Get-Process -Name "KidGuard.Service" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     sc.exe config $ServiceName binPath= "`"$ServiceExePath`"" start= auto | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to update service $ServiceName (code $LASTEXITCODE). If previously locked by an older version SDDL, please uninstall or reset permissions first."
+    }
 } else {
     sc.exe create $ServiceName binPath= "`"$ServiceExePath`"" start= auto DisplayName= "KidGuard PC Guard Service" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Failed to create service $ServiceName." }
+    if ($LASTEXITCODE -ne 0) { throw "Failed to create service $ServiceName (code $LASTEXITCODE)." }
 }
 
 # Crash recovery: restart after 30s / 60s / 60s, reset counter daily
@@ -75,12 +90,11 @@ sc.exe failure $ServiceName reset= 86400 actions= restart/30000/restart/60000/re
 sc.exe failureflag $ServiceName 1 | Out-Null
 
 if ($HardenDacl) {
-    $sddl = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCLCSWRPLORC;;;BA)(A;;CCLCSWLOCRRC;;;AU)S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)"
-    sc.exe sdset $ServiceName $sddl | Out-Null
+    sc.exe sdset $ServiceName $hardenedSddl 2>$null | Out-Null
     if ($LASTEXITCODE -eq 0) {
         Write-Host "Applied DACL hardening to $ServiceName." -ForegroundColor Green
     } else {
-        Write-Warning "Failed to apply DACL hardening."
+        Write-Warning "Skipping DACL hardening (code $LASTEXITCODE). Service still works normally."
     }
 }
 
@@ -105,3 +119,4 @@ if (Test-Path $AgentExePath) {
 }
 
 Write-Host "KidGuard portable service ready: $ServiceName -> $ServiceExePath" -ForegroundColor Green
+exit 0

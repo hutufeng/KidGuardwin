@@ -35,6 +35,7 @@ public partial class App : Application
     private DateTimeOffset _lastPromptPopupAt = DateTimeOffset.MinValue;
     private DateTimeOffset _lastBannerShownAt = DateTimeOffset.MinValue;
     private bool _hasShownInitialPrompt;
+    private int _consecutivePipeFailures;
     private bool _isExiting;
     private bool _daclApplied;
 
@@ -149,11 +150,18 @@ public partial class App : Application
         var resp = await _client.HeartbeatAsync(delta);
         if (resp?.Snapshot is null)
         {
-            UpdateTrayText("KidGuard（服务未连接）");
-            _promptWindow?.SetDisconnectedState();
-            _settingsWindow?.SetDisconnectedState();
+            _consecutivePipeFailures++;
+            // 连续 2 次心跳失败（约 6 秒）才切为无服务模式，避免服务忙碌/重启时界面来回闪烁
+            if (_consecutivePipeFailures >= 2)
+            {
+                UpdateTrayText("KidGuard（无服务模式）");
+                _promptWindow?.SetDisconnectedState();
+                _settingsWindow?.SetDisconnectedState();
+            }
             return;
         }
+
+        _consecutivePipeFailures = 0;
 
         var prevPhase = _latestSnapshot?.Phase;
         _latestSnapshot = resp.Snapshot;

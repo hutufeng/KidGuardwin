@@ -2,6 +2,7 @@ using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 using System.Threading.Tasks;
 
 namespace KidGuard.Agent;
@@ -17,6 +18,14 @@ public enum WindowsServiceState
 
 public static class ServiceManagerHelper
 {
+    // 默认 Administrators 完全控制（无 SACL 段，避免无 SeSecurityPrivilege 报错）
+    private const string DefaultSddl =
+        "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;AU)";
+
+    // 加固 SDDL：保留 Administrators 的 WRITE_DAC (WD) 避免永久自锁，仅移除任务管理器常规停止/删除/改配置权限
+    private const string HardenedSddl =
+        "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWRPLORCWD;;;BA)(A;;CCLCSWLOCRRC;;;AU)";
+
     public static WindowsServiceState QueryStatus(string serviceName)
     {
         try
@@ -82,47 +91,106 @@ public static class ServiceManagerHelper
             return RunElevatedPowerShellScriptAsync(scriptPath, args, "安装并启动服务");
         }
 
-        // 无 scripts 目录时直接内置提权 sc.exe 就地安装
-        var daclCmd = hardenDacl
-            ? $"sc.exe sdset \"{serviceName}\" \"D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCLCSWRPLORC;;;BA)(A;;CCLCSWLOCRRC;;;AU)S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)\";"
-            : string.Empty;
-
         var agentExe = Path.Combine(appRootDir, "KidGuard.Agent.exe");
-        var taskCmd = File.Exists(agentExe)
-            ? $"try {{ $a = New-ScheduledTaskAction -Execute '{agentExe}' -WorkingDirectory '{appRootDir}'; $t = New-ScheduledTaskTrigger -AtLogOn; $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds 0); Register-ScheduledTask -TaskName 'KidGuardAgentLogon' -Action $a -Trigger $t -Settings $s -Force | Out-Null }} catch {{}};"
-            : string.Empty;
+        var dataDir = Path.Combine(appRootDir, "data");
+        var hardenLine = hardenDacl ? "sc.exe sdset $svcName '__HARDENED_SDDL__' 2>$null | Out-Null" : string.Empty;
+        var ps = """
+            $ErrorActionPreference = 'Continue'
+            $svcName = '__SVC_NAME__'
+            $svcExe = '__SVC_EXE__'
+            $agentExe = '__AGENT_EXE__'
+            $appDir = '__APP_DIR__'
+            $dataDir = '__DATA_DIR__'
+            New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
 
-        var inlineCmd =
-            $"$ErrorActionPreference='Stop';" +
-            $"New-Item -ItemType Directory -Path '{Path.Combine(appRootDir, "data")}' -Force | Out-Null;" +
-            $"sc.exe query \"{serviceName}\" 2>$null | Out-Null;" +
-            $"if ($LASTEXITCODE -eq 0) {{" +
-            $"  sc.exe sdset \"{serviceName}\" \"D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)\" 2>$null | Out-Null;" +
-            $"  sc.exe stop \"{serviceName}\" 2>$null | Out-Null; Start-Sleep -Seconds 2;" +
-            $"  sc.exe config \"{serviceName}\" binPath= \"\\\"{svcExe}\\\"\" start= auto;" +
-            $"}} else {{" +
-            $"  sc.exe create \"{serviceName}\" binPath= \"\\\"{svcExe}\\\"\" start= auto DisplayName= \"KidGuard PC Guard Service\";" +
-            $"}};" +
-            $"sc.exe failure \"{serviceName}\" reset= 86400 actions= restart/30000/restart/60000/restart/60000;" +
-            $"sc.exe failureflag \"{serviceName}\" 1;" +
-            daclCmd +
-            taskCmd +
-            $"sc.exe start \"{serviceName}\"";
+            sc.exe query $svcName 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                sc.exe failure $svcName reset= 0 actions= "" 2>$null | Out-Null
+                sc.exe sdset $svcName '__DEFAULT_SDDL__' 2>$null | Out-Null
+                sc.exe stop $svcName 2>$null | Out-Null
+                for ($i = 0; $i -lt 8; $i++) {
+                    $q = sc.exe query $svcName 2>$null
+                    if ($LASTEXITCODE -ne 0 -or ($q -match 'STOPPED')) { break }
+                    Start-Sleep -Seconds 1
+                }
+                Get-Process -Name 'KidGuard.Service' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                sc.exe config $svcName binPath= "`"$svcExe`"" start= auto | Out-Null
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } else {
+                sc.exe create $svcName binPath= "`"$svcExe`"" start= auto DisplayName= "KidGuard PC Guard Service" | Out-Null
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
 
-        return RunElevatedCommandAsync(inlineCmd, "安装并启动服务");
+            sc.exe failure $svcName reset= 86400 actions= restart/30000/restart/60000/restart/60000 2>$null | Out-Null
+            sc.exe failureflag $svcName 1 2>$null | Out-Null
+            __HARDEN_LINE__
+            sc.exe start $svcName 2>$null | Out-Null
+
+            if (Test-Path $agentExe) {
+                try {
+                    $a = New-ScheduledTaskAction -Execute $agentExe -WorkingDirectory $appDir
+                    $t = New-ScheduledTaskTrigger -AtLogOn
+                    $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+                    Register-ScheduledTask -TaskName 'KidGuardAgentLogon' -Action $a -Trigger $t -Settings $s -Force | Out-Null
+                } catch { }
+            }
+            exit 0
+            """
+            .Replace("__SVC_NAME__", EscapePs(serviceName))
+            .Replace("__SVC_EXE__", EscapePs(svcExe))
+            .Replace("__AGENT_EXE__", EscapePs(agentExe))
+            .Replace("__APP_DIR__", EscapePs(appRootDir))
+            .Replace("__DATA_DIR__", EscapePs(dataDir))
+            .Replace("__DEFAULT_SDDL__", DefaultSddl)
+            .Replace("__HARDENED_SDDL__", HardenedSddl)
+            .Replace("__HARDEN_LINE__", hardenLine);
+
+        return RunElevatedCommandAsync(ps, "安装并启动服务");
     }
 
-    public static Task<(bool Success, string Message)> StartServiceAsync(string serviceName)
+    public static Task<(bool Success, string Message)> StartServiceAsync(string serviceName, bool hardenDacl = true)
     {
-        var cmd = $"sc.exe start \"{serviceName}\"; Start-Sleep -Seconds 1";
-        return RunElevatedCommandAsync(cmd, "启动服务");
+        var hardenLine = hardenDacl ? "sc.exe sdset $svcName '__HARDENED_SDDL__' 2>$null | Out-Null" : string.Empty;
+        var ps = """
+            $ErrorActionPreference = 'Continue'
+            $svcName = '__SVC_NAME__'
+            sc.exe failure $svcName reset= 86400 actions= restart/30000/restart/60000/restart/60000 2>$null | Out-Null
+            sc.exe failureflag $svcName 1 2>$null | Out-Null
+            __HARDEN_LINE__
+            sc.exe start $svcName 2>$null | Out-Null
+            Start-Sleep -Seconds 1
+            $q = sc.exe query $svcName 2>$null
+            if ($q -match 'RUNNING' -or $q -match 'START_PENDING') { exit 0 }
+            exit 1
+            """
+            .Replace("__SVC_NAME__", EscapePs(serviceName))
+            .Replace("__HARDENED_SDDL__", HardenedSddl)
+            .Replace("__HARDEN_LINE__", hardenLine);
+        return RunElevatedCommandAsync(ps, "启动服务");
     }
 
     public static Task<(bool Success, string Message)> StopServiceAsync(string serviceName)
     {
-        var defaultSddl = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
-        var cmd = $"sc.exe sdset \"{serviceName}\" \"{defaultSddl}\" | Out-Null; sc.exe stop \"{serviceName}\" | Out-Null; Start-Sleep -Seconds 3; Get-Process -Name 'KidGuard.Service' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue";
-        return RunElevatedCommandAsync(cmd, "停止服务");
+        var ps = """
+            $ErrorActionPreference = 'Continue'
+            $svcName = '__SVC_NAME__'
+            sc.exe failure $svcName reset= 0 actions= "" 2>$null | Out-Null
+            sc.exe sdset $svcName '__DEFAULT_SDDL__' 2>$null | Out-Null
+            sc.exe stop $svcName 2>$null | Out-Null
+            for ($i = 0; $i -lt 8; $i++) {
+                $q = sc.exe query $svcName 2>$null
+                if ($LASTEXITCODE -ne 0 -or ($q -match 'STOPPED')) { break }
+                Start-Sleep -Seconds 1
+            }
+            Get-Process -Name 'KidGuard.Service' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+            $q2 = sc.exe query $svcName 2>$null
+            if ($LASTEXITCODE -eq 1060 -or ($q2 -match 'STOPPED')) { exit 0 }
+            exit 1
+            """
+            .Replace("__SVC_NAME__", EscapePs(serviceName))
+            .Replace("__DEFAULT_SDDL__", DefaultSddl);
+        return RunElevatedCommandAsync(ps, "停止服务");
     }
 
     public static Task<(bool Success, string Message)> UninstallServiceAsync(string serviceName, string appRootDir)
@@ -133,9 +201,28 @@ public static class ServiceManagerHelper
             return RunElevatedPowerShellScriptAsync(scriptPath, $"-ServiceName \"{serviceName}\"", "卸载服务");
         }
 
-        var defaultSddl = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
-        var cmd = $"sc.exe sdset \"{serviceName}\" \"{defaultSddl}\" | Out-Null; sc.exe stop \"{serviceName}\" | Out-Null; Start-Sleep -Seconds 3; Get-Process -Name 'KidGuard.Service' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; sc.exe delete \"{serviceName}\"; Unregister-ScheduledTask -TaskName 'KidGuardAgentLogon' -Confirm:$false -ErrorAction SilentlyContinue | Out-Null";
-        return RunElevatedCommandAsync(cmd, "卸载服务");
+        var ps = """
+            $ErrorActionPreference = 'Continue'
+            $svcName = '__SVC_NAME__'
+            sc.exe failure $svcName reset= 0 actions= "" 2>$null | Out-Null
+            sc.exe sdset $svcName '__DEFAULT_SDDL__' 2>$null | Out-Null
+            sc.exe stop $svcName 2>$null | Out-Null
+            for ($i = 0; $i -lt 8; $i++) {
+                $q = sc.exe query $svcName 2>$null
+                if ($LASTEXITCODE -ne 0 -or ($q -match 'STOPPED')) { break }
+                Start-Sleep -Seconds 1
+            }
+            Get-Process -Name 'KidGuard.Service' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+            sc.exe delete $svcName 2>$null | Out-Null
+            Unregister-ScheduledTask -TaskName 'KidGuardAgentLogon' -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+            sc.exe query $svcName 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 1060) { exit 0 }
+            exit 1
+            """
+            .Replace("__SVC_NAME__", EscapePs(serviceName))
+            .Replace("__DEFAULT_SDDL__", DefaultSddl);
+        return RunElevatedCommandAsync(ps, "卸载服务");
     }
 
     public static (bool Success, string Message) OpenAppDirectory(string appRootDir)
@@ -157,6 +244,8 @@ public static class ServiceManagerHelper
         }
     }
 
+    private static string EscapePs(string value) => value.Replace("'", "''");
+
     private static string? FindScript(string appRootDir, string fileName)
     {
         var direct = Path.Combine(appRootDir, "scripts", fileName);
@@ -177,15 +266,12 @@ public static class ServiceManagerHelper
 
     private static string? ResolveServiceExePath(string appRootDir)
     {
-        // 1) 绿色单目录布局（推荐）：与 Agent 同目录
         var sameDir = Path.Combine(appRootDir, "KidGuard.Service.exe");
         if (File.Exists(sameDir)) return sameDir;
 
-        // 2) 兼容双子目录布局（Service/ 与 Agent/）
         var subDir = Path.Combine(appRootDir, "Service", "KidGuard.Service.exe");
         if (File.Exists(subDir)) return subDir;
 
-        // 3) 开发目录兜底
         var baseDir = AppContext.BaseDirectory;
         var baseSame = Path.Combine(baseDir, "KidGuard.Service.exe");
         if (File.Exists(baseSame)) return baseSame;
@@ -205,10 +291,11 @@ public static class ServiceManagerHelper
         return RunElevatedProcessAsync("powershell.exe", psArgs, actionName);
     }
 
-    private static Task<(bool Success, string Message)> RunElevatedCommandAsync(string command, string actionName)
+    private static Task<(bool Success, string Message)> RunElevatedCommandAsync(string script, string actionName)
     {
-        var escaped = command.Replace("\"", "\\\"");
-        var psArgs = $"-NoProfile -ExecutionPolicy Bypass -Command \"{escaped}\"";
+        // 使用 UTF-16LE Base64 -EncodedCommand，彻底消除引号、空格、$ 变量与中文路径转义问题
+        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+        var psArgs = $"-NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}";
         return RunElevatedProcessAsync("powershell.exe", psArgs, actionName);
     }
 
